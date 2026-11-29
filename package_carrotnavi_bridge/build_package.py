@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -23,7 +24,7 @@ USB_ROOT_DIR = BUILD_DIR / "usb_root"
 OUTER_ZIP_PATH = REPO_ROOT / "HKG_5W_CarrotNavi_USB.zip"
 VERSION_JSON_PATH = REPO_ROOT / "version.json"
 
-BRIDGE_VERSION = "1.3.6"
+BRIDGE_VERSION = "1.3.7"
 GITHUB_OWNER = "GRT47"
 GITHUB_REPO = "HKG_5W_CarrotNavi"
 GITHUB_BRANCH = "main"
@@ -83,6 +84,43 @@ def normalize_lf(path: Path) -> bytes:
     raw = path.read_bytes().replace(b"\r\n", b"\n")
     path.write_bytes(raw)
     return raw
+
+
+def _clean_md_inline(text: str) -> str:
+    text = re.sub(r":[a-zA-Z0-9_+-]+:", "", text)
+    text = text.replace("**", "").replace("`", "")
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def extract_release_notes(changelog_path: Path) -> str:
+    """Convert changelog/vX.Y.Z.md into clean structured lines for the OTA update popup."""
+    if not changelog_path.is_file():
+        return ""
+    out_lines: list[str] = []
+    for raw_line in changelog_path.read_text(encoding="utf-8").splitlines():
+        if not raw_line.strip():
+            continue
+        stripped = raw_line.strip()
+        if stripped.startswith("# ") or stripped == "---":
+            continue
+        if stripped.startswith("## "):
+            heading = _clean_md_inline(stripped[3:])
+            if heading:
+                out_lines.append(f"[{heading}]")
+            continue
+        leading_spaces = len(raw_line) - len(raw_line.lstrip(" "))
+        if stripped.startswith("- ") or stripped.startswith("* "):
+            body = _clean_md_inline(stripped[2:])
+            if body:
+                if leading_spaces >= 2:
+                    out_lines.append(f"  - {body}")
+                else:
+                    out_lines.append(f"• {body}")
+            continue
+        cleaned = _clean_md_inline(stripped)
+        if cleaned:
+            out_lines.append(cleaned)
+    return "\n".join(out_lines)
 
 
 def _parse_uleb128(data: bytes, off: int) -> tuple[int, int]:
@@ -168,6 +206,8 @@ def build() -> None:
     if panel_mod_path.is_file():
         panel_version = str(json.loads(panel_mod_path.read_text(encoding="utf-8")).get("version", "")).strip()
 
+    release_notes = extract_release_notes(REPO_ROOT / "changelog" / f"v{BRIDGE_VERSION}.md")
+
     version_doc = {
         "version": BRIDGE_VERSION,
         "repository": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git",
@@ -177,6 +217,7 @@ def build() -> None:
         "release_panel_version": panel_version,
         "release_panel_zip_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest/download/carrotbridge-panel.zip",
         "release_panel_zip_sha256_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest/download/carrotbridge-panel.zip.sha256",
+        "release_notes": release_notes,
         "files": files_manifest,
     }
     version_bytes = (json.dumps(version_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")

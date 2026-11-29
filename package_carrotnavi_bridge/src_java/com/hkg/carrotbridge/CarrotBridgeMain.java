@@ -68,8 +68,10 @@ import javax.net.ssl.X509TrustManager;
  */
 public class CarrotBridgeMain {
 
-    public static final String BRIDGE_VERSION = "1.3.6";
+    public static final String BRIDGE_VERSION = "1.3.7";
     public static final long GPS_STALE_TIMEOUT_MS = 2500L;
+    public static final int BUMP_HOLD_DIST_M = 6;
+    public static final double BUMP_FALLBACK_START_DIST_M = 40.0;
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final Charset UTF16LE = Charset.forName("UTF-16LE");
     private static final Charset UTF16BE = Charset.forName("UTF-16BE");
@@ -85,6 +87,8 @@ public class CarrotBridgeMain {
     public static final String SHOW_UI_TRIGGER_PATH = RAM_TMP_DIR + "/carrotbridge_show_ui";
     public static final String CHECK_UPDATE_TRIGGER_PATH = RAM_TMP_DIR + "/carrotbridge_check_update";
     public static final String OTA_RESTART_FLAG_PATH = RAM_TMP_DIR + "/carrotbridge_ota_restart";
+    public static final String UPDATE_POPUP_PAYLOAD_PATH = RAM_TMP_DIR + "/carrotbridge_update_popup.txt";
+    public static final String SHOW_UPDATE_POPUP_TRIGGER_PATH = RAM_TMP_DIR + "/carrotbridge_show_update_popup";
     public static final String SVC_PID_FILE_PATH = RAM_TMP_DIR + "/carrotbridge_svc.pid";
     public static final String JAVA_PID_FILE_PATH = RAM_TMP_DIR + "/carrotbridge_java.pid";
     public static final String HOTSPOT_PAUSE_FILE_PATH = RAM_TMP_DIR + "/carrotbridge_hotspot_pause";
@@ -121,6 +125,13 @@ public class CarrotBridgeMain {
         public int trapBarGraph = 0;
         public int camWarnDistM = 0;
         public long lastCamWarnDistMs = 0L;
+
+        // Speed bump distance tracker (avoids pinning nSdiDist to 60m at 5Hz)
+        public boolean bumpActive = false;
+        public boolean bumpHadLiveDist = false;
+        public int lastBumpLiveDistM = 0;
+        public double bumpEstDistM = 0.0;
+        public long lastBumpTickMs = 0L;
 
         // Section speed enforcement (구간단속) popup & 0x4F distance & latched limit
         public int warnPopupInfo = 0;
@@ -426,6 +437,8 @@ public class CarrotBridgeMain {
             // 1. NaviCluster.updateTBTTrapInfo()
             if (line.contains("updateTBTTrapInfo()")) {
                 interestingForTrace = true;
+                boolean prevHasCamera = (st.fixedSpeed > 0 || st.mobileSpeed > 0 || st.redlineSpeed > 0
+                        || st.speedInfoType > 0 || st.cameraSafetyAlert > 0);
                 Map<String, Integer> kv = extractIntMap(line);
                 if (kv.containsKey("fixedSpeed")) st.fixedSpeed = normalizeTrapSpeed(kv.get("fixedSpeed"));
                 if (kv.containsKey("mobileSpeed")) st.mobileSpeed = normalizeTrapSpeed(kv.get("mobileSpeed"));
@@ -453,9 +466,10 @@ public class CarrotBridgeMain {
                     st.sectionLatchedSpeed = st.trapSpeedLimit;
                     st.lastTrapSpeedMs = System.currentTimeMillis();
                 }
-                if (st.fixedSpeed == 0 && st.mobileSpeed == 0 && st.redlineSpeed == 0
-                        && st.speedInfoType == 0 && st.cameraSafetyAlert == 0
-                        && st.warningZone == 0 && st.nonSpeed == 0) {
+                boolean nowHasCamera = (st.fixedSpeed > 0 || st.mobileSpeed > 0 || st.redlineSpeed > 0
+                        || st.speedInfoType > 0 || st.cameraSafetyAlert > 0);
+                if ((prevHasCamera && !nowHasCamera)
+                        || (!nowHasCamera && st.warningZone == 0 && st.warningZone2 == 0 && st.nonSpeed == 0)) {
                     st.camWarnDistM = 0;
                 }
                 refreshRoadLimitLocked(st);
@@ -2256,6 +2270,55 @@ public class CarrotBridgeMain {
                 && (nowMs - st.lastGpsFixMs) <= GPS_STALE_TIMEOUT_MS;
     }
 
+    private static boolean isSpeedBumpWarningCode(int code) {
+        return code == 8 || code == 15 || code == 128 || code == -128;
+    }
+
+    private static void resetSpeedBumpTrackerLocked(NavState st) {
+        st.bumpActive = false;
+        st.bumpHadLiveDist = false;
+        st.lastBumpLiveDistM = 0;
+        st.bumpEstDistM = 0.0;
+        st.lastBumpTickMs = 0L;
+    }
+
+    private static int resolveSpeedBumpDistLocked(NavState st, int liveWarnDistM, long nowMs) {
+        double dtSec = (st.bumpActive && st.lastBumpTickMs > 0L && nowMs > st.lastBumpTickMs)
+                ? Math.min(2.0, (nowMs - st.lastBumpTickMs) / 1000.0)
+                : 0.0;
+        double speedMps = (st.posSpeedKph > 0.5 && st.posSpeedKph < 300.0)
+                ? (st.posSpeedKph / 3.6)
+                : 0.0;
+        double deltaM = speedMps * dtSec;
+
+        if (liveWarnDistM > 0) {
+            if (!st.bumpActive || liveWarnDistM != st.lastBumpLiveDistM) {
+                st.bumpEstDistM = liveWarnDistM;
+                st.lastBumpLiveDistM = liveWarnDistM;
+            } else if (deltaM > 0.0) {
+                double stepFloor = Math.max(BUMP_HOLD_DIST_M, liveWarnDistM - 9);
+                st.bumpEstDistM = Math.max(stepFloor, st.bumpEstDistM - deltaM);
+            }
+            st.bumpHadLiveDist = true;
+        } else {
+            if (!st.bumpActive) {
+                st.bumpEstDistM = BUMP_FALLBACK_START_DIST_M;
+                st.lastBumpLiveDistM = 0;
+            } else {
+                st.lastBumpLiveDistM = 0;
+                if (deltaM > 0.0) {
+                    st.bumpEstDistM = Math.max(BUMP_HOLD_DIST_M, st.bumpEstDistM - deltaM);
+                } else if (st.bumpHadLiveDist && st.bumpEstDistM < BUMP_HOLD_DIST_M) {
+                    st.bumpEstDistM = BUMP_HOLD_DIST_M;
+                }
+            }
+        }
+
+        st.bumpActive = true;
+        st.lastBumpTickMs = nowMs;
+        return Math.max(BUMP_HOLD_DIST_M, (int) Math.round(st.bumpEstDistM));
+    }
+
     public static CarrotPacket buildCarrotPacket(NavState st) {
         return buildCarrotPacket(st, System.currentTimeMillis());
     }
@@ -2279,8 +2342,10 @@ public class CarrotBridgeMain {
             int gen5wCamLimit = st.trapSpeedLimit > 0 ? st.trapSpeedLimit
                     : (st.slifSpeedLimit > 0 ? st.slifSpeedLimit : pkt.nRoadLimitSpeed);
             boolean isSchoolZone = (st.warningZone == 2 || st.warningZone2 == 2);
-            boolean isSpeedBump = (st.warningZone == 8 || st.warningZone == 15 || st.warningZone == 128
-                    || st.warningZone2 == 8 || st.warningZone2 == 15 || st.warningZone2 == 128);
+            boolean isSpeedBump = isSpeedBumpWarningCode(st.warningZone) || isSpeedBumpWarningCode(st.warningZone2);
+            if (!isSpeedBump) {
+                resetSpeedBumpTrackerLocked(st);
+            }
 
             int avgSpd = (st.rangeCamAvgMovingSpd > 0 && st.rangeCamAvgMovingSpd < 255)
                     ? st.rangeCamAvgMovingSpd
@@ -2345,17 +2410,17 @@ public class CarrotBridgeMain {
                 // Item 1 / 3: Signal + speed camera (or rear signal+speed camera if PLATE_RECOGN)
                 pkt.nSdiType = isRearCamera ? 76 : 0;
                 pkt.nSdiSpeedLimit = st.redlineSpeed;
-                pkt.nSdiDist = Math.max(camDist, 50);
+                pkt.nSdiDist = camDist > 0 ? camDist : 50;
             } else if (st.fixedSpeed > 0) {
                 // Item 1 / 3: Fixed speed camera (or rear speed camera if PLATE_RECOGN)
                 pkt.nSdiType = isRearCamera ? 75 : 1;
                 pkt.nSdiSpeedLimit = st.fixedSpeed;
-                pkt.nSdiDist = Math.max(camDist, 50);
+                pkt.nSdiDist = camDist > 0 ? camDist : 50;
             } else if (st.mobileSpeed > 0) {
                 // Item 2: Mobile speed camera
                 pkt.nSdiType = 7;
                 pkt.nSdiSpeedLimit = st.mobileSpeed;
-                pkt.nSdiDist = Math.max(camDist, 50);
+                pkt.nSdiDist = camDist > 0 ? camDist : 50;
             } else if ((st.speedInfoType == 5 || st.cameraSafetyAlert == 3) && gen5wCamLimit > 0) {
                 // Gen5W Signal + Speed Camera (speedInfoType: 5, cameraSafetyAlert3, speedLimit: 50/60/70...)
                 pkt.nSdiType = isRearCamera ? 76 : 0;
@@ -2378,16 +2443,17 @@ public class CarrotBridgeMain {
                 pkt.nSdiDist = st.nextCamDist;
             } else if (isSchoolZone) {
                 // Item 6: School Zone without fixed camera
+                int szDist = camDist > 0 ? camDist : 100;
                 pkt.nSdiType = 20;
                 pkt.nSdiSpeedLimit = 30;
-                pkt.nSdiDist = Math.max(camDist, 100);
+                pkt.nSdiDist = szDist;
                 pkt.nSdiPlusType = 20;
                 pkt.nSdiPlusSpeedLimit = 30;
-                pkt.nSdiPlusDist = Math.max(camDist, 100);
+                pkt.nSdiPlusDist = szDist;
                 pkt.nRoadLimitSpeed = 30;
             } else if (isSpeedBump) {
-                // Item 7: Speed Bump
-                int bumpDist = Math.max(camDist, 60);
+                // Item 7: Speed Bump (use live updateNaviWarnDist when present; never clamp up to 60m or mix in SCC nextCamDist)
+                int bumpDist = resolveSpeedBumpDistLocked(st, st.camWarnDistM, nowMs);
                 pkt.nSdiType = 22;
                 pkt.nSdiDist = bumpDist;
                 pkt.nSdiPlusType = 22;
@@ -2399,10 +2465,11 @@ public class CarrotBridgeMain {
             if (pkt.nSdiType >= 0 && pkt.nSdiType != 20 && isSchoolZone) {
                 pkt.nSdiPlusType = 20;
                 pkt.nSdiPlusSpeedLimit = 30;
-                pkt.nSdiPlusDist = Math.max(camDist, 100);
+                pkt.nSdiPlusDist = camDist > 0 ? camDist : 100;
             } else if (pkt.nSdiType >= 0 && pkt.nSdiType != 22 && isSpeedBump) {
+                // Primary SDI is a camera/section, so st.camWarnDistM belongs to the primary alert; track bump separately.
                 pkt.nSdiPlusType = 22;
-                pkt.nSdiPlusDist = Math.max(camDist, 60);
+                pkt.nSdiPlusDist = resolveSpeedBumpDistLocked(st, 0, nowMs);
                 if (pkt.roadcate <= 1) pkt.roadcate = 4;
             }
 
@@ -3264,6 +3331,10 @@ public class CarrotBridgeMain {
                         if (fromUi) {
                             StatusDashboardOverlay.notifyUpdateResult(11, nowStr);
                         }
+                        UpdatePopupInfo panelPopup = consumePendingUpdatePopup();
+                        if (panelPopup != null) {
+                            StatusDashboardOverlay.showUpdatePopup(panelPopup);
+                        }
                     } else if (fromUi) {
                         StatusDashboardOverlay.notifyUpdateResult(rc, nowStr);
                     }
@@ -3359,11 +3430,21 @@ public class CarrotBridgeMain {
         final File statusFile = new File(STATUS_FILE_PATH);
         final File showUiTriggerFile = new File(SHOW_UI_TRIGGER_PATH);
         final File checkUpdateTriggerFile = new File(CHECK_UPDATE_TRIGGER_PATH);
+        final File showUpdatePopupTriggerFile = new File(SHOW_UPDATE_POPUP_TRIGGER_PATH);
 
         System.out.println("[CarrotBridge] Starting daemon v" + BRIDGE_VERSION + " (installDir=" + installDir + ")");
         commaTxEnabled = loadCommaTxEnabledConfig(installDir);
         enableMnsoftClusterLogging();
         StatusDashboardOverlay.init(installDir, navState);
+
+        UpdatePopupInfo startupPopup = consumePendingUpdatePopup();
+        if (startupPopup == null) {
+            startupPopup = detectRecentOtaUpgradeForPopup(installDir, BRIDGE_VERSION, System.currentTimeMillis());
+        }
+        if (startupPopup != null) {
+            markUpdatePopupShownInRam(BRIDGE_VERSION);
+            StatusDashboardOverlay.showUpdatePopupDelayed(startupPopup, 1500L);
+        }
 
         // 1. Thread: Listen on UDP 7705 for CarrotPilot broadcasts
         Thread udp7705Thread = new Thread(new Runnable() {
@@ -3567,6 +3648,10 @@ public class CarrotBridgeMain {
             if (showUiTriggerFile.exists()) {
                 showUiTriggerFile.delete();
                 StatusDashboardOverlay.show();
+            }
+            if (showUpdatePopupTriggerFile.exists()) {
+                showUpdatePopupTriggerFile.delete();
+                StatusDashboardOverlay.showUpdatePopup(loadInstalledPopupPreview(installDir, BRIDGE_VERSION));
             }
             if (checkUpdateTriggerFile.exists()) {
                 checkUpdateTriggerFile.delete();
@@ -5060,6 +5145,8 @@ public class CarrotBridgeMain {
                     String panelMsg = "분할화면 패널 자동 설치·적용 완료 (v" + BRIDGE_VERSION + ", " + nowStr + ")";
                     lastAutoUpdateStatus = panelMsg;
                     try { writeBytesAtomic(statusNoteFile, (panelMsg + "\n").getBytes(UTF8)); } catch (Exception ignored) {}
+                    writePendingUpdatePopup(buildPopupInfoFromVersionJson(
+                            verJson, BRIDGE_VERSION, remoteVersion, false, true, ""));
                     healStaleServicePidFile(installDir);
                     return 11;
                 }
@@ -5143,6 +5230,19 @@ public class CarrotBridgeMain {
             }
             lastAutoUpdateStatus = doneMsg;
             try { writeBytesAtomic(statusNoteFile, (doneMsg + "\n").getBytes(UTF8)); } catch (Exception ignored) {}
+            if (updatedCount > 0 || panelRes == 1) {
+                String fallbackChangelogMd = "";
+                if (extractJsonStringUnescaped(verJson, "release_notes").isEmpty()) {
+                    try {
+                        byte[] mdBytes = httpsDownloadWithTls12(baseUrl + "/changelog/v" + remoteVersion + ".md", 5);
+                        fallbackChangelogMd = new String(mdBytes, UTF8);
+                    } catch (Exception ignored) {
+                    }
+                }
+                String prevVer = !localVersion.isEmpty() ? localVersion : BRIDGE_VERSION;
+                writePendingUpdatePopup(buildPopupInfoFromVersionJson(
+                        verJson, prevVer, remoteVersion, updatedCount > 0, panelRes == 1, fallbackChangelogMd));
+            }
             healStaleServicePidFile(installDir);
             if (updatedCount > 0) return 10; // 10 signals caller to restart daemon
             if (panelRes == 1) return 11;    // 11 signals panel mod installed/applied live (no daemon restart)
@@ -5186,6 +5286,238 @@ public class CarrotBridgeMain {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    static final class UpdatePopupInfo {
+        final String title;
+        final String versionBadge;
+        final String subtitle;
+        final String notes;
+
+        UpdatePopupInfo(String title, String versionBadge, String subtitle, String notes) {
+            this.title = title == null ? "" : title;
+            this.versionBadge = versionBadge == null ? "" : versionBadge;
+            this.subtitle = subtitle == null ? "" : subtitle;
+            this.notes = notes == null ? "" : notes;
+        }
+    }
+
+    private static String stripMarkdownInline(String s) {
+        if (s == null || s.isEmpty()) return "";
+        String cleaned = s.replaceAll(":[a-zA-Z0-9_+-]+:", "");
+        cleaned = cleaned.replace("**", "").replace("`", "");
+        cleaned = cleaned.replaceAll("\\s{2,}", " ").trim();
+        return cleaned;
+    }
+
+    static String formatMarkdownChangelogForPopup(String md) {
+        if (md == null || md.isEmpty()) return "";
+        String[] rawLines = md.split("\\r?\\n");
+        StringBuilder out = new StringBuilder();
+        for (String rawLine : rawLines) {
+            String trimmed = rawLine.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("# ") || "---".equals(trimmed)) {
+                continue;
+            }
+            String formatted = null;
+            if (trimmed.startsWith("## ")) {
+                String heading = stripMarkdownInline(trimmed.substring(3));
+                if (!heading.isEmpty()) {
+                    formatted = "[" + heading + "]";
+                }
+            } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+                int leading = 0;
+                while (leading < rawLine.length() && rawLine.charAt(leading) == ' ') {
+                    leading++;
+                }
+                String body = stripMarkdownInline(trimmed.substring(2));
+                if (!body.isEmpty()) {
+                    formatted = (leading >= 2) ? ("  - " + body) : ("• " + body);
+                }
+            } else {
+                String cleaned = stripMarkdownInline(trimmed);
+                if (!cleaned.isEmpty()) {
+                    formatted = cleaned;
+                }
+            }
+            if (formatted != null) {
+                if (out.length() > 0) out.append('\n');
+                out.append(formatted);
+            }
+        }
+        return out.toString();
+    }
+
+    static String serializeUpdatePopup(UpdatePopupInfo info) {
+        if (info == null) return "";
+        String t = info.title.replace('\r', ' ').replace('\n', ' ');
+        String v = info.versionBadge.replace('\r', ' ').replace('\n', ' ');
+        String s = info.subtitle.replace('\r', ' ').replace('\n', ' ');
+        return "TITLE=" + t + "\n"
+                + "VERSION=" + v + "\n"
+                + "SUBTITLE=" + s + "\n"
+                + "---\n"
+                + info.notes + "\n";
+    }
+
+    static UpdatePopupInfo parseUpdatePopup(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return null;
+        String[] lines = raw.split("\\r?\\n", -1);
+        String title = "";
+        String ver = "";
+        String sub = "";
+        StringBuilder notes = new StringBuilder();
+        boolean inBody = false;
+        for (String line : lines) {
+            if (!inBody) {
+                if ("---".equals(line)) {
+                    inBody = true;
+                } else if (line.startsWith("TITLE=")) {
+                    title = line.substring(6).trim();
+                } else if (line.startsWith("VERSION=")) {
+                    ver = line.substring(8).trim();
+                } else if (line.startsWith("SUBTITLE=")) {
+                    sub = line.substring(9).trim();
+                }
+            } else {
+                if (notes.length() > 0) notes.append('\n');
+                notes.append(line);
+            }
+        }
+        String noteStr = notes.toString().trim();
+        if (title.isEmpty() && noteStr.isEmpty()) return null;
+        if (title.isEmpty()) title = "자동 업데이트 완료";
+        return new UpdatePopupInfo(title, ver, sub, noteStr);
+    }
+
+    static boolean isRecentOtaStatusForVersion(String statusText, long ageMs, String currentVersion) {
+        if (statusText == null || currentVersion == null || currentVersion.isEmpty()) return false;
+        if (ageMs < 0L || ageMs > 180000L) return false;
+        return statusText.contains("새 버전(v" + currentVersion + ") 업데이트 완료");
+    }
+
+    static UpdatePopupInfo buildPopupInfoFromVersionJson(
+            String verJson,
+            String prevVersion,
+            String remoteVersion,
+            boolean bridgeUpdated,
+            boolean panelUpdated,
+            String fallbackChangelogMd) {
+        String ver = (remoteVersion != null && !remoteVersion.isEmpty())
+                ? remoteVersion
+                : extractJsonString(verJson, "version");
+        String panelVer = extractJsonString(verJson, "release_panel_version");
+
+        String notes = "";
+        if (!bridgeUpdated && panelUpdated) {
+            notes = extractJsonStringUnescaped(verJson, "release_panel_notes").trim();
+        }
+        if (notes.isEmpty()) {
+            notes = extractJsonStringUnescaped(verJson, "release_notes").trim();
+        }
+        if (notes.isEmpty() && fallbackChangelogMd != null && !fallbackChangelogMd.isEmpty()) {
+            notes = formatMarkdownChangelogForPopup(fallbackChangelogMd);
+        }
+        if (notes.isEmpty()) {
+            if (panelUpdated && !bridgeUpdated) {
+                notes = "[HMG-API 분할화면 패널]\n"
+                        + "• HMG-API 순정 앱 메뉴 · 사용자 버튼(★) · 분할화면 위젯이 최신 버전으로 자동 적용되었습니다.\n"
+                        + "• 앱 메뉴나 ★ 버튼이 새로 추가된 경우 다음 부팅(재부팅) 후 바로 사용할 수 있습니다.";
+            } else {
+                notes = "[안내]\n"
+                        + "• 최신 버전(v" + ver + ")으로 자동 업데이트되었습니다.\n"
+                        + (panelUpdated ? "• HMG-API 분할화면 패널도 함께 최신 버전으로 적용되었습니다.\n" : "")
+                        + "• 자세한 내용은 GitHub 저장소의 변경 이력에서 확인할 수 있습니다.";
+            }
+        }
+
+        String title = bridgeUpdated ? "자동 업데이트 완료" : "분할화면 패널 업데이트";
+        String badge;
+        if (bridgeUpdated) {
+            if (prevVersion != null && !prevVersion.isEmpty() && !prevVersion.equals(ver) && !ver.isEmpty()) {
+                badge = "v" + prevVersion + " → v" + ver;
+            } else {
+                badge = ver.isEmpty() ? ("v" + BRIDGE_VERSION) : ("v" + ver);
+            }
+        } else {
+            badge = !panelVer.isEmpty() ? ("패널 v" + panelVer) : ("v" + BRIDGE_VERSION);
+        }
+
+        String subtitle;
+        if (bridgeUpdated && panelUpdated) {
+            subtitle = "새 버전 및 HMG-API 분할화면 패널이 자동으로 적용되었습니다.";
+        } else if (bridgeUpdated) {
+            subtitle = "새 버전이 자동으로 적용되어 브릿지가 재시작되었습니다.";
+        } else {
+            subtitle = "HMG-API 분할화면 · 앱 메뉴 패키지가 자동으로 적용되었습니다.";
+        }
+        return new UpdatePopupInfo(title, badge, subtitle, notes);
+    }
+
+    private static void writePendingUpdatePopup(UpdatePopupInfo info) {
+        if (info == null) return;
+        try {
+            ensureRamTmpDir();
+            writeBytesNoSync(new File(UPDATE_POPUP_PAYLOAD_PATH), serializeUpdatePopup(info).getBytes(UTF8));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static UpdatePopupInfo consumePendingUpdatePopup() {
+        File f = new File(UPDATE_POPUP_PAYLOAD_PATH);
+        if (!f.isFile()) return null;
+        try {
+            byte[] raw = readAllBytes(new FileInputStream(f));
+            f.delete();
+            return parseUpdatePopup(new String(raw, UTF8));
+        } catch (Throwable ignored) {
+            try { f.delete(); } catch (Throwable ignored2) {}
+            return null;
+        }
+    }
+
+    private static void markUpdatePopupShownInRam(String version) {
+        if (version == null || version.isEmpty()) return;
+        try {
+            ensureRamTmpDir();
+            writeBytesNoSync(new File(RAM_TMP_DIR + "/carrotbridge_popup_shown_" + version), "1\n".getBytes(UTF8));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static UpdatePopupInfo detectRecentOtaUpgradeForPopup(String installDir, String currentVersion, long nowMs) {
+        if (installDir == null || currentVersion == null || currentVersion.isEmpty()) return null;
+        File shownMarker = new File(RAM_TMP_DIR + "/carrotbridge_popup_shown_" + currentVersion);
+        if (shownMarker.isFile()) return null;
+        File statusFile = new File(installDir, "config/last_update_status.txt");
+        if (!statusFile.isFile()) return null;
+        try {
+            long ageMs = nowMs - statusFile.lastModified();
+            String statusText = new String(readAllBytes(new FileInputStream(statusFile)), UTF8);
+            if (!isRecentOtaStatusForVersion(statusText, ageMs, currentVersion)) {
+                return null;
+            }
+            File localVerFile = new File(installDir, "version.json");
+            String verJson = localVerFile.isFile()
+                    ? new String(readAllBytes(new FileInputStream(localVerFile)), UTF8)
+                    : "";
+            boolean panelApplied = statusText.contains("분할화면 패널");
+            return buildPopupInfoFromVersionJson(verJson, "", currentVersion, true, panelApplied, "");
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static UpdatePopupInfo loadInstalledPopupPreview(String installDir, String currentVersion) {
+        String verJson = "";
+        try {
+            File localVerFile = new File(installDir, "version.json");
+            if (localVerFile.isFile()) {
+                verJson = new String(readAllBytes(new FileInputStream(localVerFile)), UTF8);
+            }
+        } catch (Throwable ignored) {
+        }
+        return buildPopupInfoFromVersionJson(verJson, "", currentVersion, true, false, "");
     }
 
     private static String extractJsonString(String json, String key) {
@@ -5267,10 +5599,20 @@ public class CarrotBridgeMain {
         // exists (AP and STA cannot run concurrently on this Broadcom firmware). Deleted by the daemon on every boot.
         private static final String HOTSPOT_PAUSE_FILE = HOTSPOT_PAUSE_FILE_PATH;
         static final long AUTO_CLOSE_DURATION_MS = 60000L;
+        static final long UPDATE_POPUP_AUTO_CLOSE_MS = 20000L;
         private static volatile boolean isVisible = false;
         private static volatile long shownAtMs = 0L;
         private static volatile boolean autoClosePaused = false;
         private static volatile long autoCloseRemainingMs = AUTO_CLOSE_DURATION_MS;
+        private static volatile Object updatePopupRootView = null;
+        private static volatile Object updatePopupCountdownBtn = null;
+        private static volatile Object updatePopupCountdownIcon = null;
+        private static volatile Object updatePopupCountdownText = null;
+        private static volatile boolean updatePopupVisible = false;
+        private static volatile long updatePopupShownAtMs = 0L;
+        private static volatile boolean updatePopupPaused = false;
+        private static volatile long updatePopupRemainMs = UPDATE_POPUP_AUTO_CLOSE_MS;
+        private static volatile int updatePopupPausedStyleState = -1;
         private static volatile String actionBannerMsg = "";
         private static volatile long lastSysBadgeMs = 0L;
         private static volatile String cachedSysBadgeText = "CPU --   RAM --";
@@ -5282,11 +5624,22 @@ public class CarrotBridgeMain {
         private static volatile File cachedThermalFile = null;
         private static volatile boolean thermalSearchDone = false;
 
-        static long computeAutoCloseRemainingMs(long shownMs, boolean paused, long pausedRemainMs, long nowMs) {
+        private static long computeRemainingMsForDuration(long durationMs, long shownMs, boolean paused, long pausedRemainMs, long nowMs) {
             if (paused) {
-                return Math.max(1000L, Math.min(AUTO_CLOSE_DURATION_MS, pausedRemainMs));
+                return Math.max(1000L, Math.min(durationMs, pausedRemainMs));
             }
-            return AUTO_CLOSE_DURATION_MS - Math.max(0L, nowMs - shownMs);
+            return durationMs - Math.max(0L, nowMs - shownMs);
+        }
+
+        private static String formatCountdownForDuration(long durationMs, long shownMs, boolean paused, long pausedRemainMs, long nowMs) {
+            long remMs = computeRemainingMsForDuration(durationMs, shownMs, paused, pausedRemainMs, nowMs);
+            long maxSec = durationMs / 1000L;
+            long remSec = Math.min(maxSec, Math.max(1L, (remMs + 999L) / 1000L));
+            return paused ? (remSec + "초 · 일시정지") : (remSec + "초 후 닫힘");
+        }
+
+        static long computeAutoCloseRemainingMs(long shownMs, boolean paused, long pausedRemainMs, long nowMs) {
+            return computeRemainingMsForDuration(AUTO_CLOSE_DURATION_MS, shownMs, paused, pausedRemainMs, nowMs);
         }
 
         static boolean shouldAutoClose(long shownMs, boolean paused, long nowMs) {
@@ -5295,9 +5648,20 @@ public class CarrotBridgeMain {
         }
 
         static String formatCountdownText(long shownMs, boolean paused, long pausedRemainMs, long nowMs) {
-            long remMs = computeAutoCloseRemainingMs(shownMs, paused, pausedRemainMs, nowMs);
-            long remSec = Math.min(60L, Math.max(1L, (remMs + 999L) / 1000L));
-            return paused ? (remSec + "초 · 일시정지") : (remSec + "초 후 닫힘");
+            return formatCountdownForDuration(AUTO_CLOSE_DURATION_MS, shownMs, paused, pausedRemainMs, nowMs);
+        }
+
+        static long computeUpdatePopupRemainingMs(long shownMs, boolean paused, long pausedRemainMs, long nowMs) {
+            return computeRemainingMsForDuration(UPDATE_POPUP_AUTO_CLOSE_MS, shownMs, paused, pausedRemainMs, nowMs);
+        }
+
+        static boolean shouldAutoCloseUpdatePopup(long shownMs, boolean paused, long nowMs) {
+            if (paused) return false;
+            return (nowMs - shownMs) >= UPDATE_POPUP_AUTO_CLOSE_MS;
+        }
+
+        static String formatUpdatePopupCountdownText(long shownMs, boolean paused, long pausedRemainMs, long nowMs) {
+            return formatCountdownForDuration(UPDATE_POPUP_AUTO_CLOSE_MS, shownMs, paused, pausedRemainMs, nowMs);
         }
 
         private static void resetAutoCloseState(long nowMs) {
@@ -6499,11 +6863,62 @@ public class CarrotBridgeMain {
             return root;
         }
 
+        private static final int[] OVERLAY_WINDOW_TYPES = new int[]{2020, 2008, 2009, 2005};
+
+        private static void attachViewToWindowManager(Object candidateRoot, String title, int wtype) throws Exception {
+            Class<?> viewCls = Class.forName("android.view.View");
+            Class<?> vgLpCls = Class.forName("android.view.ViewGroup$LayoutParams");
+            Class<?> wmLpCls = Class.forName("android.view.WindowManager$LayoutParams");
+            Class<?> vmCls = Class.forName("android.view.ViewManager");
+            // FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL | FLAG_KEEP_SCREEN_ON | FLAG_LAYOUT_IN_SCREEN | FLAG_FULLSCREEN
+            int flags = 0x00000008 | 0x00000020 | 0x00000080 | 0x00000100 | 0x00000400;
+            Constructor<?> wmLpCtor = wmLpCls.getConstructor(int.class, int.class, int.class, int.class, int.class);
+            Method addViewMethod = vmCls.getMethod("addView", viewCls, vgLpCls);
+            Object wmLp = wmLpCtor.newInstance(-1, -1, wtype, flags, -3);
+            wmLpCls.getField("gravity").setInt(wmLp, 0x33); // TOP | LEFT
+            wmLpCls.getMethod("setTitle", CharSequence.class).invoke(wmLp, title);
+            addViewMethod.invoke(windowManager, candidateRoot, wmLp);
+
+            // Disable ViewRootImpl sound effects (mMediaDisabled = true) so ViewRootImpl.playSoundEffect()
+            // never queries Settings.System.getInt -> SecurityException in standalone app_process.
+            try {
+                Object vri = viewCls.getMethod("getViewRootImpl").invoke(candidateRoot);
+                if (vri != null) {
+                    java.lang.reflect.Field fMedia = vri.getClass().getDeclaredField("mMediaDisabled");
+                    fMedia.setAccessible(true);
+                    fMedia.setBoolean(vri, true);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private static void detachOverlayRootView(Object oldRoot) {
+            try {
+                if (oldRoot != null && windowManager != null) {
+                    Class<?> viewCls = Class.forName("android.view.View");
+                    Class<?> vmCls = Class.forName("android.view.ViewManager");
+                    try {
+                        viewCls.getMethod("setVisibility", int.class).invoke(oldRoot, 8); // View.GONE
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        vmCls.getMethod("removeView", viewCls).invoke(windowManager, oldRoot);
+                    } catch (Throwable t) {
+                        windowManager.getClass().getMethod("removeViewImmediate", viewCls).invoke(windowManager, oldRoot);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
         private static void showOnUiThread() {
             try {
                 if (!ensureUiContextOnUiThread()) {
                     System.out.println("[CarrotBridge] StatusDashboardOverlay show skipped: UI context unavailable");
                     return;
+                }
+                if (updatePopupVisible || updatePopupRootView != null) {
+                    hideUpdatePopupOnUiThread();
                 }
                 if (isVisible && rootOverlayView != null) {
                     if (!autoClosePaused) {
@@ -6514,46 +6929,12 @@ public class CarrotBridgeMain {
                 }
 
                 Class<?> viewCls = Class.forName("android.view.View");
-                Class<?> vgLpCls = Class.forName("android.view.ViewGroup$LayoutParams");
-                Class<?> wmLpCls = Class.forName("android.view.WindowManager$LayoutParams");
-                Class<?> vmCls = Class.forName("android.view.ViewManager");
-
-                // Window types verified in android.policy.odex (PhoneWindowManager.checkAddPermission @ 0x1bce4):
-                // 2020 = TYPE_VOLUME_OVERLAY (layer 18, outAppOp = -1, INTERNAL_SYSTEM_WINDOW granted to uid=0, touchable)
-                // 2008 = TYPE_SYSTEM_DIALOG  (layer 17, outAppOp = -1, INTERNAL_SYSTEM_WINDOW granted to uid=0, touchable)
-                // 2009 = TYPE_KEYGUARD_DIALOG(layer 13, outAppOp = -1, INTERNAL_SYSTEM_WINDOW granted to uid=0, touchable)
-                // 2005 = TYPE_TOAST          (layer 6,  outAppOp = -1, no permission required, touchable)
-                // Note: 2010/2003/2002 set outAppOp=24 (OP_SYSTEM_ALERT_WINDOW), which causes AppOpsService
-                // to throw SecurityException("Bad call: specified package android under uid 0 but it is really 1000").
-                int[] candidateTypes = new int[]{2020, 2008, 2009, 2005};
-                // FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL | FLAG_KEEP_SCREEN_ON | FLAG_LAYOUT_IN_SCREEN | FLAG_FULLSCREEN
-                int flags = 0x00000008 | 0x00000020 | 0x00000080 | 0x00000100 | 0x00000400;
-                Constructor<?> wmLpCtor = wmLpCls.getConstructor(int.class, int.class, int.class, int.class, int.class);
-                Method addViewMethod = vmCls.getMethod("addView", viewCls, vgLpCls);
-
-                for (int wtype : candidateTypes) {
+                for (int wtype : OVERLAY_WINDOW_TYPES) {
                     Dash built = new Dash();
                     try {
                         // Build a fresh view tree per candidate so a failed addView never leaves a poisoned View in WindowManagerGlobal.mViews
                         Object candidateRoot = buildDashboard(built);
-                        // Full screen: MATCH_PARENT x MATCH_PARENT, PixelFormat.TRANSLUCENT (-3)
-                        Object wmLp = wmLpCtor.newInstance(-1, -1, wtype, flags, -3);
-                        wmLpCls.getField("gravity").setInt(wmLp, 0x33); // TOP | LEFT
-                        wmLpCls.getMethod("setTitle", CharSequence.class).invoke(wmLp, "CarrotNaviStatusOverlay");
-                        addViewMethod.invoke(windowManager, candidateRoot, wmLp);
-
-                        // Disable ViewRootImpl sound effects (mMediaDisabled = true) so ViewRootImpl.playSoundEffect()
-                        // never queries AudioManager -> Settings.System.getInt -> ActivityManagerService.getContentProvider("settings"),
-                        // which throws SecurityException("Unable to find app for caller ...") in standalone app_process.
-                        try {
-                            Object vri = viewCls.getMethod("getViewRootImpl").invoke(candidateRoot);
-                            if (vri != null) {
-                                java.lang.reflect.Field fMedia = vri.getClass().getDeclaredField("mMediaDisabled");
-                                fMedia.setAccessible(true);
-                                fMedia.setBoolean(vri, true);
-                            }
-                        } catch (Throwable ignored) {
-                        }
+                        attachViewToWindowManager(candidateRoot, "CarrotNaviStatusOverlay", wtype);
 
                         rootOverlayView = candidateRoot;
                         dash = built;
@@ -6584,23 +6965,345 @@ public class CarrotBridgeMain {
             dash = null;
             isVisible = false;
             resetAutoCloseState(0L);
+            removeCallbacksFromUi(REFRESH_TASK);
+            detachOverlayRootView(oldRoot);
+        }
+
+        private static final Runnable UPDATE_POPUP_REFRESH_TASK = new Runnable() {
+            @Override
+            public void run() {
+                refreshUpdatePopupOnUiThread();
+            }
+        };
+
+        public static void showUpdatePopup(final UpdatePopupInfo info) {
+            if (info == null) return;
+            postToUi(new Runnable() {
+                @Override
+                public void run() {
+                    showUpdatePopupOnUiThread(info, 0);
+                }
+            });
+        }
+
+        public static void showUpdatePopupDelayed(final UpdatePopupInfo info, final long delayMs) {
+            if (info == null) return;
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    if (delayMs > 0L) {
+                        try { Thread.sleep(delayMs); } catch (InterruptedException ignored) {}
+                    }
+                    int waitHandler = 0;
+                    while (uiHandler == null && waitHandler < 15) {
+                        waitHandler++;
+                        try { Thread.sleep(1000L); } catch (InterruptedException ignored) {}
+                    }
+                    if (uiHandler == null) return;
+                    postToUi(new Runnable() {
+                        @Override
+                        public void run() {
+                            showUpdatePopupOnUiThread(info, 0);
+                        }
+                    });
+                }
+            }, "CarrotUpdatePopupStarter");
+            t.setDaemon(true);
+            t.start();
+        }
+
+        public static void hideUpdatePopup() {
+            postToUi(new Runnable() {
+                @Override
+                public void run() {
+                    hideUpdatePopupOnUiThread();
+                }
+            });
+        }
+
+        private static void toggleUpdatePopupPauseFromUi() {
+            long now = System.currentTimeMillis();
+            if (!updatePopupPaused) {
+                updatePopupRemainMs = Math.max(1000L, Math.min(UPDATE_POPUP_AUTO_CLOSE_MS,
+                        UPDATE_POPUP_AUTO_CLOSE_MS - Math.max(0L, now - updatePopupShownAtMs)));
+                updatePopupPaused = true;
+            } else {
+                long rem = Math.max(1000L, Math.min(UPDATE_POPUP_AUTO_CLOSE_MS, updatePopupRemainMs));
+                updatePopupShownAtMs = now - (UPDATE_POPUP_AUTO_CLOSE_MS - rem);
+                updatePopupPaused = false;
+            }
+            refreshUpdatePopupOnUiThread();
+        }
+
+        private static Object buildUpdatePopupView(final UpdatePopupInfo info, final Object[] refs) throws Exception {
+            final U u = new U(sysContext);
+            Class<?> ctxCls = Class.forName("android.content.Context");
+            Class<?> viewCls = Class.forName("android.view.View");
+            Class<?> vgCls = Class.forName("android.view.ViewGroup");
+            Class<?> vgLpCls = Class.forName("android.view.ViewGroup$LayoutParams");
+            Class<?> flCls = Class.forName("android.widget.FrameLayout");
+            Class<?> flLpCls = Class.forName("android.widget.FrameLayout$LayoutParams");
+            Class<?> svCls = Class.forName("android.widget.ScrollView");
+            Method setBgColor = viewCls.getMethod("setBackgroundColor", int.class);
+            Method flAddView = vgCls.getMethod("addView", viewCls, vgLpCls);
+
+            Object root = flCls.getConstructor(ctxCls).newInstance(sysContext);
+            disableViewEffects(root, true);
+
+            // Child 0: dimmed backdrop (tapping outside closes popup)
+            Object backdrop = u.view();
+            setBgColor.invoke(backdrop, 0xAA050A14);
+            attachPopupClickListener(backdrop, new Runnable() {
+                @Override
+                public void run() {
+                    hideUpdatePopupOnUiThread();
+                }
+            });
+            flAddView.invoke(root, backdrop, flLpCls.getConstructor(int.class, int.class).newInstance(-1, -1));
+
+            // Child 1: centered modal card (780dp x 376dp)
+            Object card = u.ll(1, 0);
+            u.bg(card, C_CARD, C_BORDER_STRONG, 1.5f, 20f);
+            u.pad(card, 24f, 20f, 24f, 18f);
+            attachTouchSwallowListener(card);
+
+            // Header row
+            Object header = u.ll(0, G_CV);
+            Object iconPill = u.ll(0, G_CENTER);
+            u.bg(iconPill, 0xFF132B24, C_OK, 1f, 10f);
+            u.add(iconPill, u.icon("download", C_OK, 2.2f), 20f, 20f);
+            u.add(header, iconPill, 36f, 36f);
+            u.add(header, u.text(info.title, 21f, C_WHITE, true), WRAP, WRAP, 0f, 12f, 0f, 0f, 0f);
+            if (!info.versionBadge.isEmpty()) {
+                Object verBadge = u.gravity(u.text(info.versionBadge, 13f, C_ON_ACCENT, true), G_CENTER);
+                u.bg(verBadge, C_ACCENT, C_ACCENT, 0f, 14f);
+                u.pad(verBadge, 12f, 0f, 12f, 0f);
+                u.add(header, verBadge, WRAP, 28f, 0f, 12f, 0f, 0f, 0f);
+            }
+            u.add(header, u.view(), 0f, 1f, 1f, 0f, 0f, 0f, 0f);
+
+            Object cdBtn = u.ll(0, G_CENTER);
+            u.bg(cdBtn, C_BTN, C_BORDER_STRONG, 1f, 11f);
+            u.pad(cdBtn, 10f, 0f, 12f, 0f);
+            Object cdIcon = u.icon("pause", C_MUTED, 2.2f);
+            u.add(cdBtn, cdIcon, 13f, 13f);
+            Object cdText = u.text("", 13f, C_TEXT_2, true);
+            u.add(cdBtn, cdText, WRAP, WRAP, 0f, 6f, 0f, 0f, 0f);
+            attachPopupClickListener(cdBtn, new Runnable() {
+                @Override
+                public void run() {
+                    toggleUpdatePopupPauseFromUi();
+                }
+            });
+            u.add(header, cdBtn, WRAP, 36f);
+
+            Object closeBtn = u.ll(0, G_CENTER);
+            u.bg(closeBtn, C_BTN, C_BORDER_STRONG, 1f, 10f);
+            u.add(closeBtn, u.icon("close", C_TEXT, 2.2f), 18f, 18f);
+            attachPopupClickListener(closeBtn, new Runnable() {
+                @Override
+                public void run() {
+                    hideUpdatePopupOnUiThread();
+                }
+            });
+            u.add(header, closeBtn, 36f, 36f, 0f, 10f, 0f, 0f, 0f);
+            u.add(card, header, MATCH, WRAP);
+
+            if (!info.subtitle.isEmpty()) {
+                u.add(card, u.text(info.subtitle, 14f, C_MUTED, false), MATCH, WRAP, 0f, 0f, 8f, 0f, 0f);
+            }
+
+            Object div = u.view();
+            setBgColor.invoke(div, C_DIVIDER);
+            u.add(card, div, MATCH, 1f, 0f, 0f, 12f, 0f, 12f);
+
+            // Scrollable notes container inside C_INSET
+            Object inset = u.ll(1, 0);
+            u.bg(inset, C_INSET, C_BORDER, 1f, 12f);
+            u.pad(inset, 18f, 12f, 18f, 12f);
+            Object sv = svCls.getConstructor(ctxCls).newInstance(sysContext);
+            disableViewEffects(sv, false);
             try {
-                removeCallbacksFromUi(REFRESH_TASK);
-                if (oldRoot != null && windowManager != null) {
-                    Class<?> viewCls = Class.forName("android.view.View");
-                    Class<?> vmCls = Class.forName("android.view.ViewManager");
-                    try {
-                        viewCls.getMethod("setVisibility", int.class).invoke(oldRoot, 8); // View.GONE
-                    } catch (Throwable ignored) {
+                viewCls.getMethod("setOverScrollMode", int.class).invoke(sv, 2); // OVER_SCROLL_NEVER
+            } catch (Throwable ignored) {
+            }
+            Object list = u.ll(1, 0);
+            Method setLineSpacing = u.tvCls.getMethod("setLineSpacing", float.class, float.class);
+            String[] lines = info.notes.split("\\r?\\n");
+            boolean firstRow = true;
+            for (String rawLine : lines) {
+                if (rawLine == null) continue;
+                String trimmed = rawLine.trim();
+                if (trimmed.isEmpty()) continue;
+                if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.length() > 2) {
+                    String secTitle = trimmed.substring(1, trimmed.length() - 1);
+                    int secColor = secTitle.contains("수정") ? C_ACCENT : C_OK;
+                    Object rowTv = u.text(secTitle, 13f, secColor, true);
+                    u.add(list, rowTv, MATCH, WRAP, 0f, 0f, firstRow ? 0f : 10f, 0f, 4f);
+                } else if (trimmed.startsWith("• ")) {
+                    Object rowTv = u.text(trimmed, 16f, C_TEXT, true);
+                    setLineSpacing.invoke(rowTv, (float) u.dp(4f), 1.15f);
+                    u.add(list, rowTv, MATCH, WRAP, 0f, 0f, firstRow ? 0f : 5f, 0f, 0f);
+                } else if (rawLine.startsWith("  - ") || trimmed.startsWith("- ")) {
+                    String body = trimmed.startsWith("- ") ? ("- " + trimmed.substring(2).trim()) : trimmed;
+                    Object rowTv = u.text(body, 14f, C_TEXT_2, false);
+                    setLineSpacing.invoke(rowTv, (float) u.dp(3f), 1.15f);
+                    u.add(list, rowTv, MATCH, WRAP, 0f, 16f, 3f, 0f, 0f);
+                } else {
+                    Object rowTv = u.text(trimmed, 15f, C_TEXT_2, false);
+                    setLineSpacing.invoke(rowTv, (float) u.dp(3f), 1.15f);
+                    u.add(list, rowTv, MATCH, WRAP, 0f, 0f, firstRow ? 0f : 3f, 0f, 0f);
+                }
+                firstRow = false;
+            }
+            vgCls.getMethod("addView", viewCls, vgLpCls).invoke(
+                    sv, list, vgLpCls.getConstructor(int.class, int.class).newInstance(-1, -2));
+            u.add(inset, sv, MATCH, MATCH);
+            u.add(card, inset, MATCH, 0f, 1f, 0f, 0f, 0f, 0f);
+
+            // Footer row
+            Object footer = u.ll(0, G_CV);
+            u.add(footer, u.text("바깥 영역을 누르거나 시간이 지나면 자동으로 닫힙니다", 13f, C_FAINT, false),
+                    0f, WRAP, 1f, 0f, 0f, 12f, 0f);
+
+            Object dashBtn = u.ll(0, G_CENTER);
+            u.bg(dashBtn, C_BTN, C_BORDER_STRONG, 1f, 10f);
+            u.pad(dashBtn, 16f, 0f, 16f, 0f);
+            u.add(dashBtn, u.text("대시보드 열기", 15f, C_TEXT, true), WRAP, WRAP);
+            attachPopupClickListener(dashBtn, new Runnable() {
+                @Override
+                public void run() {
+                    hideUpdatePopupOnUiThread();
+                    showOnUiThread();
+                }
+            });
+            u.add(footer, dashBtn, WRAP, 42f);
+
+            Object okBtn = u.ll(0, G_CENTER);
+            u.bg(okBtn, C_ACCENT, C_ACCENT, 0f, 10f);
+            u.add(okBtn, u.text("확인", 15f, C_ON_ACCENT, true), WRAP, WRAP);
+            attachPopupClickListener(okBtn, new Runnable() {
+                @Override
+                public void run() {
+                    hideUpdatePopupOnUiThread();
+                }
+            });
+            u.add(footer, okBtn, 110f, 42f, 0f, 10f, 0f, 0f, 0f);
+            u.add(card, footer, MATCH, WRAP, 0f, 0f, 14f, 0f, 0f);
+
+            Object cardLp = flLpCls.getConstructor(int.class, int.class, int.class)
+                    .newInstance(u.dp(780f), u.dp(376f), G_CENTER);
+            flAddView.invoke(root, card, cardLp);
+
+            refs[0] = cdBtn;
+            refs[1] = cdIcon;
+            refs[2] = cdText;
+            return root;
+        }
+
+        private static void showUpdatePopupOnUiThread(final UpdatePopupInfo info, final int attempt) {
+            try {
+                if (!ensureUiContextOnUiThread()) {
+                    if (attempt < 15) {
+                        postDelayedToUi(new Runnable() {
+                            @Override
+                            public void run() {
+                                showUpdatePopupOnUiThread(info, attempt + 1);
+                            }
+                        }, 1000L);
+                    } else {
+                        System.out.println("[CarrotBridge] UpdatePopup skipped: UI context unavailable after retries");
                     }
+                    return;
+                }
+                if (isVisible || rootOverlayView != null) {
+                    hideOnUiThread();
+                }
+                if (updatePopupVisible || updatePopupRootView != null) {
+                    hideUpdatePopupOnUiThread();
+                }
+
+                Class<?> viewCls = Class.forName("android.view.View");
+                for (int wtype : OVERLAY_WINDOW_TYPES) {
+                    Object[] refs = new Object[3];
+                    Object candidateRoot = null;
                     try {
-                        vmCls.getMethod("removeView", viewCls).invoke(windowManager, oldRoot);
+                        candidateRoot = buildUpdatePopupView(info, refs);
+                        attachViewToWindowManager(candidateRoot, "CarrotNaviUpdatePopup", wtype);
+
+                        updatePopupRootView = candidateRoot;
+                        updatePopupCountdownBtn = refs[0];
+                        updatePopupCountdownIcon = refs[1];
+                        updatePopupCountdownText = refs[2];
+                        updatePopupVisible = true;
+                        updatePopupShownAtMs = System.currentTimeMillis();
+                        updatePopupPaused = false;
+                        updatePopupRemainMs = UPDATE_POPUP_AUTO_CLOSE_MS;
+                        updatePopupPausedStyleState = -1;
+                        System.out.println("[CarrotBridge] UpdatePopup displayed (version=" + info.versionBadge + ", windowType=" + wtype + ")");
+                        refreshUpdatePopupOnUiThread();
+                        break;
                     } catch (Throwable t) {
-                        windowManager.getClass().getMethod("removeViewImmediate", viewCls).invoke(windowManager, oldRoot);
+                        Throwable cause = (t.getCause() != null) ? t.getCause() : t;
+                        System.out.println("[CarrotBridge] UpdatePopup addView(wtype=" + wtype + ") failed: " + cause);
+                        if (candidateRoot != null) {
+                            try {
+                                windowManager.getClass().getMethod("removeViewImmediate", viewCls).invoke(windowManager, candidateRoot);
+                            } catch (Throwable ignored) {
+                            }
+                        }
                     }
+                }
+            } catch (Throwable t) {
+                System.out.println("[CarrotBridge] UpdatePopup show error: " + t.getMessage());
+            }
+        }
+
+        private static void refreshUpdatePopupOnUiThread() {
+            if (!updatePopupVisible || updatePopupRootView == null) return;
+            removeCallbacksFromUi(UPDATE_POPUP_REFRESH_TASK);
+            long now = System.currentTimeMillis();
+            if (shouldAutoCloseUpdatePopup(updatePopupShownAtMs, updatePopupPaused, now)) {
+                hideUpdatePopupOnUiThread();
+                return;
+            }
+            try {
+                U u = new U(sysContext);
+                int wantedStyle = updatePopupPaused ? 1 : 0;
+                if (updatePopupPausedStyleState != wantedStyle && updatePopupCountdownBtn != null) {
+                    if (updatePopupPaused) {
+                        u.bg(updatePopupCountdownBtn, C_PAUSE_BG, C_WARN, 1f, 11f);
+                        setIconDrawable(updatePopupCountdownIcon, "play", C_WARN, 2.2f);
+                        setTextColor(updatePopupCountdownText, C_WARN);
+                    } else {
+                        u.bg(updatePopupCountdownBtn, C_BTN, C_BORDER_STRONG, 1f, 11f);
+                        setIconDrawable(updatePopupCountdownIcon, "pause", C_MUTED, 2.2f);
+                        setTextColor(updatePopupCountdownText, C_TEXT_2);
+                    }
+                    updatePopupPausedStyleState = wantedStyle;
+                }
+                if (updatePopupCountdownText != null) {
+                    setTextIfChanged(updatePopupCountdownText, formatUpdatePopupCountdownText(
+                            updatePopupShownAtMs, updatePopupPaused, updatePopupRemainMs, now));
                 }
             } catch (Throwable ignored) {
             }
+            postDelayedToUi(UPDATE_POPUP_REFRESH_TASK, 500L);
+        }
+
+        private static void hideUpdatePopupOnUiThread() {
+            Object oldRoot = updatePopupRootView;
+            updatePopupRootView = null;
+            updatePopupCountdownBtn = null;
+            updatePopupCountdownIcon = null;
+            updatePopupCountdownText = null;
+            updatePopupVisible = false;
+            updatePopupShownAtMs = 0L;
+            updatePopupPaused = false;
+            updatePopupRemainMs = UPDATE_POPUP_AUTO_CLOSE_MS;
+            updatePopupPausedStyleState = -1;
+            removeCallbacksFromUi(UPDATE_POPUP_REFRESH_TASK);
+            detachOverlayRootView(oldRoot);
         }
 
         private static String shortUpdateStatus(String s) {
@@ -7314,10 +8017,22 @@ public class CarrotBridgeMain {
          * which throws SecurityException("Unable to find app for caller ...") in a standalone app_process.
          */
         private static void attachClickListener(Object view, final Runnable action) throws Exception {
-            attachClickListener(view, true, action);
+            installTouchOnUpListener(view, true, action);
         }
 
         private static void attachClickListener(Object view, final boolean resetTimer, final Runnable action) throws Exception {
+            installTouchOnUpListener(view, resetTimer, action);
+        }
+
+        private static void attachPopupClickListener(Object view, final Runnable action) throws Exception {
+            installTouchOnUpListener(view, false, action);
+        }
+
+        private static void attachTouchSwallowListener(Object view) throws Exception {
+            installTouchOnUpListener(view, false, null);
+        }
+
+        private static void installTouchOnUpListener(Object view, final boolean resetTimer, final Runnable action) throws Exception {
             disableViewEffects(view, false);
             Class<?> touchListenerCls = Class.forName("android.view.View$OnTouchListener");
             Class<?> viewCls = Class.forName("android.view.View");
@@ -7338,7 +8053,7 @@ public class CarrotBridgeMain {
                             if ("toString".equals(mName)) {
                                 return "CarrotTouchListener";
                             }
-                            if ("onTouch".equals(mName) && args != null && args.length >= 2 && args[1] != null) {
+                            if ("onTouch".equals(mName) && action != null && args != null && args.length >= 2 && args[1] != null) {
                                 try {
                                     Object motionEvent = args[1];
                                     int act = ((Integer) motionEvent.getClass().getMethod("getAction").invoke(motionEvent)).intValue() & 0xFF;
@@ -8299,6 +9014,173 @@ public class CarrotBridgeMain {
             throw new AssertionError("extractJsonString failed for release_panel_* fields");
         }
 
+        // 7. Speed bump distance countdown & stale-camera clearing tests
+        // 7a. Live Gen5W speed bump countdown (must not clamp to 60m or jump back up when live dist clears)
+        NavState stBumpLive = new NavState();
+        stBumpLive.roadcate = 1;
+        stBumpLive.posSpeedKph = 36.0; // 10 m/s
+        long tBump0 = 2_000_000_000_000L;
+        parseLogcatLine("D/ClusterService(  555): NaviCluster.updateTBTTrapInfo() fixedSpeed: 0 mobileSpeed: 0 overSpeedAlarm: 3 redlineSpeed: 0 nonSpeed: 0 warningZone: 8 curveWarning: 0 mergeWarning: 0 tollGateCurrency: 0 tollGate: 0 displayTG: 0 barGraphLevel: 0 speedLimit: 0 busSpeed: 0 speedLimitType: 3 speedLimitUnit: 3 speedInfoType: 0 warningZone2: 0 warningZone3: 0 warningZone4: 0 displayCountry: 1cameraSafetyAlert0", stBumpLive, null);
+        parseLogcatLine("D/ClusterService(  555): NaviCluster.updateNaviWarnDist() warnDistOverDec: 100 warnDistUnderDec: 0 warnDistScale: 0", stBumpLive, null);
+        CarrotPacket bpLive1 = buildCarrotPacket(stBumpLive, tBump0);
+        if (bpLive1.nSdiType != 22 || bpLive1.nSdiDist != 100 || bpLive1.nSdiPlusDist != 100 || bpLive1.roadcate != 4) {
+            throw new AssertionError("Speed bump 100m initial mismatch: " + bpLive1.toJson());
+        }
+        parseLogcatLine("D/ClusterService(  555): NaviCluster.updateNaviWarnDist() warnDistOverDec: 40 warnDistUnderDec: 0 warnDistScale: 0", stBumpLive, null);
+        CarrotPacket bpLive2 = buildCarrotPacket(stBumpLive, tBump0 + 6000L);
+        if (bpLive2.nSdiDist != 40 || bpLive2.nSdiPlusDist != 40) {
+            throw new AssertionError("Speed bump must not clamp 40m up to 60m: " + bpLive2.toJson());
+        }
+        parseLogcatLine("D/ClusterService(  555): NaviCluster.updateNaviWarnDist() warnDistOverDec: 10 warnDistUnderDec: 0 warnDistScale: 0", stBumpLive, null);
+        CarrotPacket bpLive3 = buildCarrotPacket(stBumpLive, tBump0 + 9000L);
+        if (bpLive3.nSdiDist != 10) {
+            throw new AssertionError("Speed bump 10m mismatch: " + bpLive3.toJson());
+        }
+        CarrotPacket bpLive4 = buildCarrotPacket(stBumpLive, tBump0 + 9400L);
+        if (bpLive4.nSdiDist != BUMP_HOLD_DIST_M) {
+            throw new AssertionError("Speed bump sub-step should settle at hold floor " + BUMP_HOLD_DIST_M + ": " + bpLive4.toJson());
+        }
+        parseLogcatLine("D/ClusterService(  555): NaviCluster.updateNaviWarnDist() warnDistOverDec: 65535 warnDistUnderDec: 15 warnDistScale: 15", stBumpLive, null);
+        CarrotPacket bpLive5 = buildCarrotPacket(stBumpLive, tBump0 + 9800L);
+        if (bpLive5.nSdiDist != BUMP_HOLD_DIST_M) {
+            throw new AssertionError("Speed bump must hold floor when live dist clears while warningZone=8: " + bpLive5.toJson());
+        }
+        parseLogcatLine("D/ClusterService(  555): NaviCluster.updateTBTTrapInfo() fixedSpeed: 0 mobileSpeed: 0 overSpeedAlarm: 3 redlineSpeed: 0 nonSpeed: 0 warningZone: 0 curveWarning: 0 mergeWarning: 0 tollGateCurrency: 0 tollGate: 0 displayTG: 0 barGraphLevel: 0 speedLimit: 0 busSpeed: 0 speedLimitType: 3 speedLimitUnit: 3 speedInfoType: 0 warningZone2: 0 warningZone3: 0 warningZone4: 0 displayCountry: 1cameraSafetyAlert0", stBumpLive, null);
+        CarrotPacket bpLiveClear = buildCarrotPacket(stBumpLive, tBump0 + 10200L);
+        if (bpLiveClear.nSdiType != -1 || stBumpLive.bumpActive) {
+            throw new AssertionError("Speed bump clear failed: " + bpLiveClear.toJson());
+        }
+
+        // 7b. No-live-distance fallback & SCC nextCamDist isolation + stationary behavior
+        NavState stBumpFallback = new NavState();
+        stBumpFallback.posSpeedKph = 36.0; // 10 m/s
+        stBumpFallback.nextCamDist = 350;  // SCC forward camera dist must not pollute speed bump dist
+        parseLogcatLine("D/ClusterService(  555): NaviCluster.updateTBTTrapInfo() fixedSpeed: 0 mobileSpeed: 0 overSpeedAlarm: 3 redlineSpeed: 0 nonSpeed: 0 warningZone: 8 curveWarning: 0 mergeWarning: 0 tollGateCurrency: 0 tollGate: 0 displayTG: 0 barGraphLevel: 0 speedLimit: 0 busSpeed: 0 speedLimitType: 3 speedLimitUnit: 3 speedInfoType: 0 warningZone2: 0 warningZone3: 0 warningZone4: 0 displayCountry: 1cameraSafetyAlert0", stBumpFallback, null);
+        CarrotPacket bpFb0 = buildCarrotPacket(stBumpFallback, tBump0);
+        if (bpFb0.nSdiDist != 40 || bpFb0.nSdiPlusDist != 40) {
+            throw new AssertionError("Fallback speed bump must start at 40m (without nextCamDist): " + bpFb0.toJson());
+        }
+        CarrotPacket bpFb1 = buildCarrotPacket(stBumpFallback, tBump0 + 1000L);
+        CarrotPacket bpFb2 = buildCarrotPacket(stBumpFallback, tBump0 + 2000L);
+        CarrotPacket bpFb4 = buildCarrotPacket(stBumpFallback, tBump0 + 4000L);
+        if (bpFb1.nSdiDist != 30 || bpFb2.nSdiDist != 20 || bpFb4.nSdiDist != BUMP_HOLD_DIST_M) {
+            throw new AssertionError("Fallback speed bump countdown mismatch: 1s=" + bpFb1.nSdiDist + " 2s=" + bpFb2.nSdiDist + " 4s=" + bpFb4.nSdiDist);
+        }
+        NavState stBumpParked = new NavState();
+        stBumpParked.posSpeedKph = 0.0;
+        stBumpParked.warningZone = 8;
+        CarrotPacket bpPark1 = buildCarrotPacket(stBumpParked, tBump0);
+        CarrotPacket bpPark2 = buildCarrotPacket(stBumpParked, tBump0 + 2000L);
+        if (bpPark1.nSdiDist != 40 || bpPark2.nSdiDist != 40) {
+            throw new AssertionError("Parked fallback bump must stay at 40m: " + bpPark1.nSdiDist + " -> " + bpPark2.nSdiDist);
+        }
+
+        // 7c. Camera-to-bump transition clears stale camera warnDistM
+        NavState stCamToBump = new NavState();
+        stCamToBump.posSpeedKph = 36.0;
+        parseLogcatLine("D/ClusterService(  555): NaviCluster.updateTBTTrapInfo() fixedSpeed: 0 mobileSpeed: 0 overSpeedAlarm: 0 redlineSpeed: 0 nonSpeed: 0 warningZone: 0 curveWarning: 0 mergeWarning: 0 tollGateCurrency: 0 tollGate: 0 displayTG: 0 barGraphLevel: 0 speedLimit: 60 busSpeed: 0 speedLimitType: 0 speedLimitUnit: 1 speedInfoType: 1 warningZone2: 0 warningZone3: 0 warningZone4: 0 displayCountry: 1cameraSafetyAlert1", stCamToBump, null);
+        parseLogcatLine("D/ClusterService(  555): NaviCluster.updateNaviWarnDist() warnDistOverDec: 240 warnDistUnderDec: 0 warnDistScale: 0", stCamToBump, null);
+        CarrotPacket bpCamPre = buildCarrotPacket(stCamToBump, tBump0);
+        if (bpCamPre.nSdiType != 1 || bpCamPre.nSdiDist != 240) {
+            throw new AssertionError("Pre-bump camera mismatch: " + bpCamPre.toJson());
+        }
+        parseLogcatLine("D/ClusterService(  555): NaviCluster.updateTBTTrapInfo() fixedSpeed: 0 mobileSpeed: 0 overSpeedAlarm: 3 redlineSpeed: 0 nonSpeed: 0 warningZone: 8 curveWarning: 0 mergeWarning: 0 tollGateCurrency: 0 tollGate: 0 displayTG: 0 barGraphLevel: 0 speedLimit: 0 busSpeed: 0 speedLimitType: 3 speedLimitUnit: 3 speedInfoType: 0 warningZone2: 0 warningZone3: 0 warningZone4: 0 displayCountry: 1cameraSafetyAlert0", stCamToBump, null);
+        CarrotPacket bpAfterCam = buildCarrotPacket(stCamToBump, tBump0 + 200L);
+        if (stCamToBump.camWarnDistM != 0 || bpAfterCam.nSdiType != 22 || bpAfterCam.nSdiDist != 40) {
+            throw new AssertionError("Stale camera distance leaked into speed bump: camWarnDistM=" + stCamToBump.camWarnDistM + " pkt=" + bpAfterCam.toJson());
+        }
+
+        // 7d. Signed/unsigned warningZone codes (-128, 128, 15) all map to speed bump
+        int[] bumpCodes = new int[]{-128, 128, 15};
+        for (int code : bumpCodes) {
+            NavState stCode = new NavState();
+            stCode.warningZone = code;
+            CarrotPacket bpCode = buildCarrotPacket(stCode, tBump0);
+            if (bpCode.nSdiType != 22) {
+                throw new AssertionError("warningZone=" + code + " failed to map to speed bump: " + bpCode.toJson());
+            }
+        }
+
+        // 7e. Legacy fixedSpeed with live 30m dist must not clamp up to 50m
+        NavState stLegacyNear = new NavState();
+        parseLogcatLine("D/ClusterService(  612): NaviCluster.updateTBTTrapInfo() fixedSpeed: 60 mobileSpeed: 0 overSpeedAlarm: 1 redlineSpeed: 0 nonSpeed: 0 warningZone: 0 curveWarning: 0 mergeWarning: 0 tollGateCurrency: 0 tollGate: 0 displayTG: 0 barGraphLevel: 0 speedLimit: 60 busSpeed: 0 speedLimitType: 1 speedLimitUnit: 1 speedInfoType: 1 warningZone2: 0 warningZone3: 0 warningZone4: 0 displayCountry: 1cameraSafetyAlert1", stLegacyNear, null);
+        parseLogcatLine("D/ClusterService(  612): NaviCluster.updateNaviWarnDist() overDec: 30 underDec: 0 scale: 0", stLegacyNear, null);
+        CarrotPacket bpLegacyNear = buildCarrotPacket(stLegacyNear, tBump0);
+        if (bpLegacyNear.nSdiType != 1 || bpLegacyNear.nSdiDist != 30) {
+            throw new AssertionError("Legacy camera 30m must not clamp up to 50m: " + bpLegacyNear.toJson());
+        }
+
+        // 8. OTA Update Popup notes parsing, serialization, detection, and countdown tests
+        String escapedSampleJson = "{\"version\":\"1.3.7\",\"release_panel_version\":\"1.2.1\","
+                + "\"release_notes\":\"[새 기능]\\n• \\\"자동 업데이트\\\" 팝업 추가\\\\OK\\n  - 20초 자동 닫힘\\n\\u0041B\"}";
+        String unescapedNotes = extractJsonStringUnescaped(escapedSampleJson, "release_notes");
+        if (!unescapedNotes.contains("\"자동 업데이트\" 팝업 추가\\OK")
+                || !unescapedNotes.contains("\n  - 20초 자동 닫힘\nAB")) {
+            throw new AssertionError("extractJsonStringUnescaped mismatch: " + unescapedNotes);
+        }
+
+        String sampleChangelogMd = "# HKG 5W CarrotNavi Bridge 1.3.7\n\n"
+                + "## :sparkles: 새 기능\n"
+                + "- **업데이트 팝업** 추가\n"
+                + "  - `20초` 자동 닫힘\n\n"
+                + "## :lady_beetle: 수정된 문제\n"
+                + "- **방지턱 감속** 목표 속도 수정\n";
+        String formattedNotes = formatMarkdownChangelogForPopup(sampleChangelogMd);
+        if (!"[새 기능]\n• 업데이트 팝업 추가\n  - 20초 자동 닫힘\n[수정된 문제]\n• 방지턱 감속 목표 속도 수정".equals(formattedNotes)) {
+            throw new AssertionError("formatMarkdownChangelogForPopup mismatch: " + formattedNotes);
+        }
+
+        UpdatePopupInfo origPopup = new UpdatePopupInfo(
+                "자동 업데이트 완료",
+                "v1.3.6 → v1.3.7",
+                "새 버전이 자동으로 적용되어 브릿지가 재시작되었습니다.",
+                formattedNotes
+        );
+        UpdatePopupInfo parsedPopup = parseUpdatePopup(serializeUpdatePopup(origPopup));
+        if (parsedPopup == null
+                || !origPopup.title.equals(parsedPopup.title)
+                || !origPopup.versionBadge.equals(parsedPopup.versionBadge)
+                || !origPopup.subtitle.equals(parsedPopup.subtitle)
+                || !origPopup.notes.equals(parsedPopup.notes)) {
+            throw new AssertionError("UpdatePopup round-trip mismatch");
+        }
+
+        if (!isRecentOtaStatusForVersion("새 버전(v1.3.7) 업데이트 완료 (10:20:00)", 15000L, "1.3.7")
+                || isRecentOtaStatusForVersion("새 버전(v1.3.7) 업데이트 완료 (10:20:00)", 181000L, "1.3.7")
+                || isRecentOtaStatusForVersion("새 버전(v1.3.6) 업데이트 완료 (10:20:00)", 15000L, "1.3.7")
+                || isRecentOtaStatusForVersion("최신 버전 유지 중 (v1.3.7, 내비ON 확인: 10:20:00)", 15000L, "1.3.7")) {
+            throw new AssertionError("isRecentOtaStatusForVersion matrix mismatch");
+        }
+
+        UpdatePopupInfo bridgeFromJson = buildPopupInfoFromVersionJson(
+                escapedSampleJson, "1.3.6", "1.3.7", true, false, "");
+        if (!"자동 업데이트 완료".equals(bridgeFromJson.title)
+                || !"v1.3.6 → v1.3.7".equals(bridgeFromJson.versionBadge)
+                || !bridgeFromJson.notes.contains("자동 업데이트")) {
+            throw new AssertionError("buildPopupInfoFromVersionJson bridge mismatch");
+        }
+        UpdatePopupInfo panelFromJson = buildPopupInfoFromVersionJson(
+                "{\"version\":\"1.3.7\",\"release_panel_version\":\"1.2.1\"}", "1.3.7", "1.3.7", false, true, "");
+        if (!"분할화면 패널 업데이트".equals(panelFromJson.title)
+                || !"패널 v1.2.1".equals(panelFromJson.versionBadge)
+                || !panelFromJson.notes.contains("분할화면 패널")) {
+            throw new AssertionError("buildPopupInfoFromVersionJson panel fallback mismatch");
+        }
+        UpdatePopupInfo fallbackFromEmpty = buildPopupInfoFromVersionJson(
+                "{\"version\":\"1.3.7\"}", "1.3.6", "1.3.7", true, false, "");
+        if (!fallbackFromEmpty.notes.contains("v1.3.7")) {
+            throw new AssertionError("buildPopupInfoFromVersionJson empty fallback mismatch");
+        }
+
+        if (!"20초 후 닫힘".equals(StatusDashboardOverlay.formatUpdatePopupCountdownText(1000L, false, 20000L, 1000L))
+                || !"15초 후 닫힘".equals(StatusDashboardOverlay.formatUpdatePopupCountdownText(1000L, false, 20000L, 6000L))
+                || !"12초 · 일시정지".equals(StatusDashboardOverlay.formatUpdatePopupCountdownText(1000L, true, 12000L, 99999L))
+                || StatusDashboardOverlay.shouldAutoCloseUpdatePopup(1000L, true, 99999L)
+                || StatusDashboardOverlay.shouldAutoCloseUpdatePopup(1000L, false, 20999L)
+                || !StatusDashboardOverlay.shouldAutoCloseUpdatePopup(1000L, false, 21000L)) {
+            throw new AssertionError("UpdatePopup countdown helper mismatch");
+        }
+
         System.out.println("SELF-TEST PASSED! Sample 7706 JSON:\n" + pkt.toJson());
         return 0;
     }
@@ -8319,10 +9201,13 @@ public class CarrotBridgeMain {
         } else if ("show-ui".equals(args[0])) {
             ensureRamTmpDir();
             writeBytesNoSync(new File(SHOW_UI_TRIGGER_PATH), "1".getBytes(UTF8));
+        } else if ("show-update-popup".equals(args[0])) {
+            ensureRamTmpDir();
+            writeBytesNoSync(new File(SHOW_UPDATE_POPUP_TRIGGER_PATH), "1".getBytes(UTF8));
         } else if ("test-self".equals(args[0])) {
             System.exit(runSelfTest());
         } else {
-            System.err.println("Usage: CarrotBridgeMain [daemon|update|show-ui|test-self]");
+            System.err.println("Usage: CarrotBridgeMain [daemon|update|show-ui|show-update-popup|test-self]");
             System.exit(2);
         }
     }
