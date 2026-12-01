@@ -68,10 +68,14 @@ import javax.net.ssl.X509TrustManager;
  */
 public class CarrotBridgeMain {
 
-    public static final String BRIDGE_VERSION = "1.3.7";
+    public static final String BRIDGE_VERSION = "1.3.8";
     public static final long GPS_STALE_TIMEOUT_MS = 2500L;
     public static final int BUMP_HOLD_DIST_M = 6;
     public static final double BUMP_FALLBACK_START_DIST_M = 40.0;
+    public static final int SECTION_AVG_RELEASE_MARGIN_KPH = 3;
+    public static final int SECTION_AVG_ENGAGE_MARGIN_KPH = 1;
+    public static final double SECTION_CALC_MIN_TIME_SEC = 5.0;
+    public static final double SECTION_CALC_MIN_DIST_M = 50.0;
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final Charset UTF16LE = Charset.forName("UTF-16LE");
     private static final Charset UTF16BE = Charset.forName("UTF-16BE");
@@ -144,6 +148,14 @@ public class CarrotBridgeMain {
         public int cam4fScale = 15;
         public int sectionLatchedSpeed = 0;
         public long lastTrapSpeedMs = 0L;
+
+        // Section average speed smart release tracker (구간단속 평균속도 탄력제어)
+        public boolean sectionInsideActive = false;
+        public double sectionIntegrDistM = 0.0;
+        public double sectionIntegrTimeSec = 0.0;
+        public long lastSectionTickMs = 0L;
+        public boolean sectionAvgReleased = false;
+        public boolean sectionAvgIsEstimated = false;
 
         // ADAS / SCC_HU_Navi_P camera & section fields
         public int nextCamType = 0;
@@ -291,6 +303,9 @@ public class CarrotBridgeMain {
         public int nSdiPlusBlockType = -1;
         public int nSdiPlusBlockSpeed = 0;
         public int nSdiPlusBlockDist = 0;
+
+        public boolean uiSectionReleased = false;
+        public boolean uiSectionAvgEstimated = false;
 
         public int nTBTDist = 0;
         public int nTBTTurnType = -1;
@@ -2319,6 +2334,67 @@ public class CarrotBridgeMain {
         return Math.max(BUMP_HOLD_DIST_M, (int) Math.round(st.bumpEstDistM));
     }
 
+    private static void resetSectionTrackerLocked(NavState st) {
+        st.sectionInsideActive = false;
+        st.sectionIntegrDistM = 0.0;
+        st.sectionIntegrTimeSec = 0.0;
+        st.lastSectionTickMs = 0L;
+        st.sectionAvgReleased = false;
+        st.sectionAvgIsEstimated = false;
+    }
+
+    private static int resolveSectionAvgSpeedLocked(NavState st, int oemAvgSpd,
+                                                    boolean isInsideSection, long nowMs) {
+        if (!isInsideSection) {
+            resetSectionTrackerLocked(st);
+            return 0;
+        }
+        if (st.sectionInsideActive && st.lastSectionTickMs > 0L && nowMs > st.lastSectionTickMs) {
+            double dtSec = Math.min(2.0, (nowMs - st.lastSectionTickMs) / 1000.0);
+            double spdKph = (st.posSpeedKph >= 0.0 && st.posSpeedKph < 300.0) ? st.posSpeedKph : 0.0;
+            st.sectionIntegrTimeSec += dtSec;
+            if (spdKph > 0.5) {
+                st.sectionIntegrDistM += (spdKph / 3.6) * dtSec;
+            }
+        }
+        st.sectionInsideActive = true;
+        st.lastSectionTickMs = nowMs;
+        if (oemAvgSpd > 0) {
+            st.sectionAvgIsEstimated = false;
+            return oemAvgSpd;
+        }
+        if (st.sectionIntegrTimeSec >= SECTION_CALC_MIN_TIME_SEC
+                && st.sectionIntegrDistM >= SECTION_CALC_MIN_DIST_M) {
+            int calcSpd = (int) Math.round((st.sectionIntegrDistM / st.sectionIntegrTimeSec) * 3.6);
+            if (calcSpd > 0 && calcSpd < 255) {
+                st.sectionAvgIsEstimated = true;
+                return calcSpd;
+            }
+        }
+        st.sectionAvgIsEstimated = false;
+        return 0;
+    }
+
+    private static boolean updateSectionAvgReleaseLocked(NavState st, boolean isStartApproach,
+                                                         boolean hasKnownSecDist, int secLimit,
+                                                         int effectiveAvgSpd) {
+        if (!sectionAvgControlEnabled || isStartApproach || !hasKnownSecDist
+                || secLimit < 30 || effectiveAvgSpd <= 0) {
+            st.sectionAvgReleased = false;
+            return false;
+        }
+        if (st.sectionAvgReleased) {
+            if (effectiveAvgSpd >= secLimit - SECTION_AVG_ENGAGE_MARGIN_KPH) {
+                st.sectionAvgReleased = false;
+            }
+        } else {
+            if (effectiveAvgSpd <= secLimit - SECTION_AVG_RELEASE_MARGIN_KPH) {
+                st.sectionAvgReleased = true;
+            }
+        }
+        return st.sectionAvgReleased;
+    }
+
     public static CarrotPacket buildCarrotPacket(NavState st) {
         return buildCarrotPacket(st, System.currentTimeMillis());
     }
@@ -2371,12 +2447,16 @@ public class CarrotBridgeMain {
                     || (st.warnPopupInfo > 0 && st.camPopupDistM > 0)
                     || (st.speedInfoType == 4 || st.cameraSafetyAlert == 4);
             boolean isRearCamera = (st.nonSpeed == 7 || st.nonSpeed == 64 || st.nonSpeed == 31);
+            boolean isStartApproach = (st.speedInfoType == 4 || st.cameraSafetyAlert == 4);
 
             if (isSectionActive) {
                 st.lastTrapSpeedMs = nowMs;
-            } else if (st.fixedSpeed <= 0 && st.trapSpeedLimit <= 0 && st.rangeCamSpdLimit <= 0
-                    && (nowMs - st.lastTrapSpeedMs > 15000L)) {
-                st.sectionLatchedSpeed = 0;
+            } else {
+                resetSectionTrackerLocked(st);
+                if (st.fixedSpeed <= 0 && st.trapSpeedLimit <= 0 && st.rangeCamSpdLimit <= 0
+                        && (nowMs - st.lastTrapSpeedMs > 15000L)) {
+                    st.sectionLatchedSpeed = 0;
+                }
             }
 
             // 2. Primary SDI mapping (7 items, supporting both legacy fixedSpeed/redlineSpeed/mobileSpeed and Gen5W speedInfoType/cameraSafetyAlert/speedLimit)
@@ -2389,6 +2469,7 @@ public class CarrotBridgeMain {
                         : (st.slifSpeedLimit > 0 ? st.slifSpeedLimit
                         : (st.segSpeedLimit > 0 ? st.segSpeedLimit : pkt.nRoadLimitSpeed)))));
                 int secDist;
+                boolean hasKnownSecDist = true;
                 if (st.rangeCamDist > 0 && st.rangeCamDist < 65535) {
                     secDist = st.rangeCamDist;
                 } else if (st.camPopupDistM > 0) {
@@ -2397,15 +2478,22 @@ public class CarrotBridgeMain {
                     secDist = camDist;
                 } else {
                     secDist = 500;
+                    hasKnownSecDist = false;
                 }
-                pkt.nSdiType = 4;
+                int effectiveAvgSpd = resolveSectionAvgSpeedLocked(st, avgSpd, !isStartApproach, nowMs);
+                boolean releaseSectionCap = updateSectionAvgReleaseLocked(
+                        st, isStartApproach, hasKnownSecDist, secLimit, effectiveAvgSpd);
+
+                pkt.nSdiType = releaseSectionCap ? 3 : 4;
                 pkt.nSdiSpeedLimit = secLimit;
                 pkt.nSdiSection = 1;
                 pkt.nSdiDist = secDist;
-                pkt.nSdiBlockType = 2; // inOSEPS
+                pkt.nSdiBlockType = releaseSectionCap ? -1 : 2; // -1 releases flat cap to end-gantry curve; 2=inOSEPS
                 pkt.nSdiBlockSpeed = secLimit;
                 pkt.nSdiBlockDist = secDist;
-                pkt.nSdiBlockAverageSpeed = avgSpd;
+                pkt.nSdiBlockAverageSpeed = effectiveAvgSpd;
+                pkt.uiSectionReleased = releaseSectionCap;
+                pkt.uiSectionAvgEstimated = st.sectionAvgIsEstimated;
             } else if (st.redlineSpeed > 0) {
                 // Item 1 / 3: Signal + speed camera (or rear signal+speed camera if PLATE_RECOGN)
                 pkt.nSdiType = isRearCamera ? 76 : 0;
@@ -3282,6 +3370,7 @@ public class CarrotBridgeMain {
     private static volatile long discoveredCarrotTimeMs = 0L;
     private static volatile double carrotVEgoKph = 0.0;
     private static volatile boolean commaTxEnabled = true;
+    private static volatile boolean sectionAvgControlEnabled = false;
     private static volatile CarrotPacket latestSentPacket = null;
     private static volatile String latestTargetsStr = "[]";
     private static volatile Set<String> latestArpPeers = Collections.emptySet();
@@ -3368,6 +3457,35 @@ public class CarrotBridgeMain {
         return true;
     }
 
+    public static void setSectionAvgControlEnabled(boolean enabled) {
+        sectionAvgControlEnabled = enabled;
+    }
+
+    public static boolean isSectionAvgControlEnabled() {
+        return sectionAvgControlEnabled;
+    }
+
+    public static boolean loadSectionAvgControlConfig(String installDir) {
+        try {
+            File conf = new File(installDir, "config/section_avg_control.conf");
+            if (conf.isFile()) {
+                BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(conf), UTF8));
+                try {
+                    String s = br.readLine();
+                    if (s != null) {
+                        s = s.trim();
+                        if ("1".equals(s) || "true".equalsIgnoreCase(s)) return true;
+                        if ("0".equals(s) || "false".equalsIgnoreCase(s)) return false;
+                    }
+                } finally {
+                    br.close();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     public static boolean isWarmWakeNaviOnLine(String line) {
         if (line == null || line.isEmpty()) return false;
         return line.contains("ACC Status Changed : 0 -> 1")
@@ -3434,6 +3552,7 @@ public class CarrotBridgeMain {
 
         System.out.println("[CarrotBridge] Starting daemon v" + BRIDGE_VERSION + " (installDir=" + installDir + ")");
         commaTxEnabled = loadCommaTxEnabledConfig(installDir);
+        sectionAvgControlEnabled = loadSectionAvgControlConfig(installDir);
         enableMnsoftClusterLogging();
         StatusDashboardOverlay.init(installDir, navState);
 
@@ -3969,6 +4088,7 @@ public class CarrotBridgeMain {
         sb.append("  \"gpsSatUsed\": ").append(satUsed).append(",\n");
         sb.append("  \"gpsSatInView\": ").append(satInView).append(",\n");
         sb.append("  \"commaTxEnabled\": ").append(panel.txOn).append(",\n");
+        sb.append("  \"sectionAvgControlEnabled\": ").append(sectionAvgControlEnabled).append(",\n");
         sb.append("  \"commaAlive\": ").append(panel.commaAlive).append(",\n");
         sb.append("  \"commaTone\": ").append(panel.commaTone).append(",\n");
         sb.append("  \"commaValue\": \"").append(escapeJson(panel.commaValue)).append("\",\n");
@@ -5971,14 +6091,14 @@ public class CarrotBridgeMain {
             // 상태 tab: speed & enforcement
             Object limitText, roadTypeText, speedText;
             Object camBlock, camIcon, camTitle, camLimit, camDist, camBarFill, camBarRest;
-            Object secBlock, secLimit, secRemain, secRemainUnit, secAvg;
+            Object secBlock, secTitle, secLimit, secRemain, secRemainUnit, secAvgLabel, secAvg;
             Object noEnfBlock;
             // 상태 tab: connection tiles
             Object commaTileIcon, commaTileValue, commaTileSub;
             Object gpsTileIcon, gpsTileValue, gpsTileSub, gpsMeterFill, gpsMeterRest;
             Object radioTileIcon, radioTileValue, radioTileSub;
             // 설정 tab
-            Object segAp, segWifi, segOff, modeDesc, txTrack, updateHint;
+            Object segAp, segWifi, segOff, modeDesc, txTrack, secAvgTrack, updateHint;
             Object diagIp, diagComma, diagTargets, diagRoute, diagGpsStatus, diagGpsPos, diagRadio, diagBridge, diagCpu, diagRam;
             Object messageText;
             String tab = "status";
@@ -6691,7 +6811,8 @@ public class CarrotBridgeMain {
             u.pad(d.secBlock, 14f, 14f, 14f, 14f);
             Object secHead = u.ll(0, G_CV);
             u.add(secHead, u.icon("section", C_WARN, 2f), 18f, 18f);
-            u.add(secHead, u.text("구간단속 중", 16f, C_TEXT, false), 0f, WRAP, 1f, 8f, 0f, 8f, 0f);
+            d.secTitle = u.text("구간단속 중", 16f, C_TEXT, false);
+            u.add(secHead, d.secTitle, 0f, WRAP, 1f, 8f, 0f, 8f, 0f);
             d.secLimit = u.text("", 16f, C_WARN, true);
             u.add(secHead, d.secLimit, WRAP, WRAP);
             u.add(d.secBlock, secHead, MATCH, WRAP);
@@ -6706,7 +6827,8 @@ public class CarrotBridgeMain {
             u.add(secRemainCol, secRemainRow, WRAP, WRAP, 0f, 0f, 4f, 0f, 0f);
             u.add(secStats, secRemainCol, 0f, WRAP, 1f, 0f, 0f, 8f, 0f);
             Object secAvgCol = u.ll(1, 0);
-            u.add(secAvgCol, u.text("구간 평균", 13f, C_MUTED, false), WRAP, WRAP);
+            d.secAvgLabel = u.text("구간 평균", 13f, C_MUTED, false);
+            u.add(secAvgCol, d.secAvgLabel, WRAP, WRAP);
             Object secAvgRow = u.ll(0, 0x53);
             d.secAvg = u.text("-", 26f, C_OK, true);
             u.add(secAvgRow, d.secAvg, WRAP, WRAP);
@@ -6745,10 +6867,10 @@ public class CarrotBridgeMain {
             u.pad(d.settingsBody, 20f, 14f, 20f, 0f);
             u.add(root, d.settingsBody, MATCH, 0f, 1f, 0f, 0f, 0f, 0f);
 
-            // Card S1: wireless & transmit
+            // Card S1: wireless & transmit & control
             Object cardS1 = makeCard(u, d.settingsBody, 1.1f, false);
-            u.add(cardS1, u.text("무선 · 전송", 13f, C_MUTED, true), WRAP, WRAP);
-            u.add(cardS1, u.text("부팅 시 무선 모드", 15f, C_TEXT, false), WRAP, WRAP, 0f, 0f, 14f, 0f, 0f);
+            u.add(cardS1, u.text("무선 · 제어", 13f, C_MUTED, true), WRAP, WRAP);
+            u.add(cardS1, u.text("부팅 시 무선 모드", 15f, C_TEXT, false), WRAP, WRAP, 0f, 0f, 10f, 0f, 0f);
             Object segGroup = u.ll(0, G_CV);
             u.bg(segGroup, C_INSET, C_BORDER, 1f, 12f);
             u.pad(segGroup, 4f, 4f, 4f, 4f);
@@ -6772,14 +6894,14 @@ public class CarrotBridgeMain {
             });
             u.add(cardS1, segGroup, MATCH, WRAP, 0f, 0f, 8f, 0f, 0f);
             d.modeDesc = u.text("", 14f, C_TEXT_2, false);
-            u.add(cardS1, d.modeDesc, MATCH, WRAP, 0f, 0f, 10f, 0f, 0f);
+            u.add(cardS1, d.modeDesc, MATCH, WRAP, 0f, 0f, 8f, 0f, 0f);
             u.add(cardS1, u.text("핫스팟과 WiFi(Client)는 동시에 쓸 수 없습니다.", 13f, C_FAINT, false),
-                    MATCH, WRAP, 0f, 0f, 6f, 0f, 0f);
+                    MATCH, WRAP, 0f, 0f, 4f, 0f, 0f);
             u.vSpacer(cardS1);
             Object txRow = u.ll(0, G_CV);
             u.bg(txRow, C_INSET, C_BORDER, 1f, 12f);
             u.pad(txRow, 16f, 0f, 12f, 0f);
-            u.add(txRow, u.text("콤마 데이터 전송", 16f, C_TEXT, false), 0f, WRAP, 1f, 0f, 0f, 0f, 0f);
+            u.add(txRow, u.text("콤마 데이터 전송", 15f, C_TEXT, false), 0f, WRAP, 1f, 0f, 0f, 0f, 0f);
             d.txTrack = u.ll(0, G_RIGHT_CV);
             u.pad(d.txTrack, 3f, 3f, 3f, 3f);
             Object knob = u.view();
@@ -6792,9 +6914,28 @@ public class CarrotBridgeMain {
                     toggleCommaTxFromUi();
                 }
             });
-            u.add(cardS1, txRow, MATCH, 52f);
+            u.add(cardS1, txRow, MATCH, 46f);
             u.add(cardS1, u.text("끄면 UDP 7706 · TCP 7709 전송과 콤마 탐색을 멈춥니다.", 13f, C_FAINT, false),
-                    MATCH, WRAP, 0f, 0f, 8f, 0f, 0f);
+                    MATCH, WRAP, 0f, 0f, 6f, 0f, 0f);
+            Object secAvgCtrlRow = u.ll(0, G_CV);
+            u.bg(secAvgCtrlRow, C_INSET, C_BORDER, 1f, 12f);
+            u.pad(secAvgCtrlRow, 16f, 0f, 12f, 0f);
+            u.add(secAvgCtrlRow, u.text("구간단속 평균속도 탄력제어", 15f, C_TEXT, false), 0f, WRAP, 1f, 0f, 0f, 0f, 0f);
+            d.secAvgTrack = u.ll(0, G_LEFT_CV);
+            u.pad(d.secAvgTrack, 3f, 3f, 3f, 3f);
+            Object secAvgKnob = u.view();
+            u.bg(secAvgKnob, C_WHITE, C_WHITE, 0f, 12f);
+            u.add(d.secAvgTrack, secAvgKnob, 24f, 24f);
+            u.add(secAvgCtrlRow, d.secAvgTrack, 54f, 30f);
+            attachClickListener(secAvgCtrlRow, new Runnable() {
+                @Override
+                public void run() {
+                    toggleSectionAvgControlFromUi();
+                }
+            });
+            u.add(cardS1, secAvgCtrlRow, MATCH, 46f, 0f, 0f, 10f, 0f, 0f);
+            u.add(cardS1, u.text("평균속도가 낮으면 크루즈 목표속도까지 제한 해제 (종점 감속 유지)", 13f, C_FAINT, false),
+                    MATCH, WRAP, 0f, 0f, 6f, 0f, 0f);
 
             // Card S2: shortcuts
             Object cardS2 = makeCard(u, d.settingsBody, 0.9f, false);
@@ -7445,7 +7586,7 @@ public class CarrotBridgeMain {
                     setTextIfChanged(d.roadTypeText, "제한속도 · " + (pkt.roadcate == 1 ? "고속도로" : "일반도로"));
                     setTextIfChanged(d.speedText, String.valueOf(Math.round(pkt.nPosSpeed)));
 
-                    boolean section = pkt.nSdiBlockType > 0;
+                    boolean section = pkt.nSdiBlockType > 0 || pkt.uiSectionReleased;
                     int camType = pkt.nSdiType >= 0 ? pkt.nSdiType : pkt.nSdiPlusType;
                     int camLimit = pkt.nSdiType >= 0 ? pkt.nSdiSpeedLimit : pkt.nSdiPlusSpeedLimit;
                     int camDist = pkt.nSdiType >= 0 ? pkt.nSdiDist : pkt.nSdiPlusDist;
@@ -7454,6 +7595,9 @@ public class CarrotBridgeMain {
                     setVisible(d.camBlock, camera);
                     setVisible(d.noEnfBlock, !section && !camera);
                     if (section) {
+                        boolean secReleased = pkt.uiSectionReleased;
+                        setTextIfChanged(d.secTitle, secReleased ? "구간단속 · 탄력 해제" : "구간단속 중");
+                        setTextColor(d.secTitle, secReleased ? C_OK : C_TEXT);
                         setTextIfChanged(d.secLimit, pkt.nSdiBlockSpeed > 0 ? pkt.nSdiBlockSpeed + " km/h" : "");
                         if (pkt.nSdiBlockDist > 0) {
                             setTextIfChanged(d.secRemain, fmtDistNum(pkt.nSdiBlockDist));
@@ -7463,6 +7607,7 @@ public class CarrotBridgeMain {
                             setTextIfChanged(d.secRemainUnit, "");
                         }
                         int avg = pkt.nSdiBlockAverageSpeed;
+                        setTextIfChanged(d.secAvgLabel, (avg > 0 && pkt.uiSectionAvgEstimated) ? "구간 평균 (추정)" : "구간 평균");
                         setTextIfChanged(d.secAvg, avg > 0 ? String.valueOf(avg) : "-");
                         setTextColor(d.secAvg, (avg > 0 && pkt.nSdiBlockSpeed > 0 && avg > pkt.nSdiBlockSpeed) ? C_WARN : C_OK);
                     } else if (camera) {
@@ -7525,6 +7670,9 @@ public class CarrotBridgeMain {
                     setTextIfChanged(d.modeDesc, desc);
                     u.bg(d.txTrack, txOn ? C_OK : C_OFF, txOn ? C_OK : C_OFF, 0f, 15f);
                     setLayoutGravity(d.txTrack, txOn ? G_RIGHT_CV : G_LEFT_CV);
+                    boolean secAvgOn = sectionAvgControlEnabled;
+                    u.bg(d.secAvgTrack, secAvgOn ? C_OK : C_OFF, secAvgOn ? C_OK : C_OFF, 0f, 15f);
+                    setLayoutGravity(d.secAvgTrack, secAvgOn ? G_RIGHT_CV : G_LEFT_CV);
                     setTextIfChanged(d.updateHint, versionText);
 
                     // ---------- 설정: diagnostics ----------
@@ -7661,6 +7809,20 @@ public class CarrotBridgeMain {
                     ? "콤마 데이터 전송을 다시 켰습니다"
                     : "콤마 데이터 전송을 껐습니다";
             notifyPanelWidget(buildPanelSnapshot(navStateRef, installDir, latestArpPeers.size(), System.currentTimeMillis()));
+            postToUi(REFRESH_TASK);
+        }
+
+        private static void toggleSectionAvgControlFromUi() {
+            final boolean nextState = !sectionAvgControlEnabled;
+            sectionAvgControlEnabled = nextState;
+            try {
+                File conf = new File(installDir, "config/section_avg_control.conf");
+                writeBytesAtomic(conf, (nextState ? "1\n" : "0\n").getBytes(UTF8));
+            } catch (Throwable ignored) {
+            }
+            actionBannerMsg = nextState
+                    ? "구간단속 평균속도 탄력제어를 켰습니다"
+                    : "구간단속 평균속도 탄력제어를 껐습니다";
             postToUi(REFRESH_TASK);
         }
 
@@ -9180,6 +9342,123 @@ public class CarrotBridgeMain {
                 || !StatusDashboardOverlay.shouldAutoCloseUpdatePopup(1000L, false, 21000L)) {
             throw new AssertionError("UpdatePopup countdown helper mismatch");
         }
+
+        // 9. Test section average speed smart release (v1.3.8)
+        setSectionAvgControlEnabled(false);
+        NavState stSecCtrl = new NavState();
+        stSecCtrl.nRoadLimitSpeed = 100;
+        stSecCtrl.roadcate = 1;
+        stSecCtrl.rangeCamInfo = 1;
+        stSecCtrl.rangeCamSpdLimit = 100;
+        stSecCtrl.rangeCamDist = 3000;
+        stSecCtrl.rangeCamAvgMovingSpd = 85;
+        long tSec = 100000L;
+        CarrotPacket pSecOff = buildCarrotPacket(stSecCtrl, tSec);
+        if (pSecOff.nSdiType != 4 || pSecOff.nSdiBlockType != 2 || pSecOff.uiSectionReleased || pSecOff.nSdiBlockAverageSpeed != 85) {
+            throw new AssertionError("Section avg control OFF must keep flat section limit");
+        }
+
+        setSectionAvgControlEnabled(true);
+        // 9b. Approaching section start camera must stay locked and not integrate distance/time
+        stSecCtrl.speedInfoType = 4;
+        stSecCtrl.cameraSafetyAlert = 4;
+        stSecCtrl.rangeCamDist = 300;
+        CarrotPacket pSecStart = buildCarrotPacket(stSecCtrl, tSec + 1000L);
+        if (pSecStart.nSdiType != 4 || pSecStart.nSdiBlockType != 2 || pSecStart.uiSectionReleased || stSecCtrl.sectionInsideActive) {
+            throw new AssertionError("Section start approach must lock flat limit");
+        }
+
+        // 9c. Inside section: hysteresis release (<= limit-3), hold (limit-2), re-engage (>= limit-1)
+        stSecCtrl.speedInfoType = 0;
+        stSecCtrl.cameraSafetyAlert = 0;
+        stSecCtrl.rangeCamDist = 2500;
+        stSecCtrl.rangeCamAvgMovingSpd = 98;
+        CarrotPacket pSecNotYet = buildCarrotPacket(stSecCtrl, tSec + 2000L);
+        if (pSecNotYet.nSdiType != 4 || pSecNotYet.nSdiBlockType != 2 || pSecNotYet.uiSectionReleased) {
+            throw new AssertionError("avg=98 (limit 100) must not release before -3 kph margin");
+        }
+        stSecCtrl.rangeCamAvgMovingSpd = 97;
+        CarrotPacket pSecRel = buildCarrotPacket(stSecCtrl, tSec + 3000L);
+        if (pSecRel.nSdiType != 3 || pSecRel.nSdiBlockType != -1 || pSecRel.nSdiSpeedLimit != 100
+                || pSecRel.nSdiDist != 2500 || !pSecRel.uiSectionReleased || pSecRel.uiSectionAvgEstimated) {
+            throw new AssertionError("avg=97 (limit 100) must release flat limit with nSdiType=3");
+        }
+        stSecCtrl.rangeCamAvgMovingSpd = 98;
+        CarrotPacket pSecHold = buildCarrotPacket(stSecCtrl, tSec + 4000L);
+        if (pSecHold.nSdiType != 3 || pSecHold.nSdiBlockType != -1 || !pSecHold.uiSectionReleased) {
+            throw new AssertionError("Hysteresis must keep released state at avg=98");
+        }
+        stSecCtrl.rangeCamAvgMovingSpd = 99;
+        CarrotPacket pSecReengage = buildCarrotPacket(stSecCtrl, tSec + 5000L);
+        if (pSecReengage.nSdiType != 4 || pSecReengage.nSdiBlockType != 2 || pSecReengage.uiSectionReleased) {
+            throw new AssertionError("avg=99 (>= limit-1) must re-engage flat section limit");
+        }
+
+        // 9d. Approaching end camera keeps nSdiType=3 + real remaining dist so CarrotPilot decelerates smoothly
+        stSecCtrl.rangeCamAvgMovingSpd = 90;
+        stSecCtrl.rangeCamDist = 220;
+        stSecCtrl.speedInfoType = 1;
+        stSecCtrl.cameraSafetyAlert = 1;
+        stSecCtrl.camWarnDistM = 220;
+        CarrotPacket pSecEnd = buildCarrotPacket(stSecCtrl, tSec + 6000L);
+        if (pSecEnd.nSdiType != 3 || pSecEnd.nSdiBlockType != -1 || pSecEnd.nSdiDist != 220 || !pSecEnd.uiSectionReleased) {
+            throw new AssertionError("Section end approach mismatch: dist=" + pSecEnd.nSdiDist);
+        }
+
+        // 9e. Unknown distance failsafe lock
+        stSecCtrl.speedInfoType = 0;
+        stSecCtrl.cameraSafetyAlert = 0;
+        stSecCtrl.rangeCamDist = 0;
+        stSecCtrl.camPopupDistM = 0;
+        stSecCtrl.camWarnDistM = 0;
+        stSecCtrl.nextCamDist = 0;
+        stSecCtrl.rangeCamAvgMovingSpd = 80;
+        CarrotPacket pSecNoDist = buildCarrotPacket(stSecCtrl, tSec + 7000L);
+        if (pSecNoDist.nSdiType != 4 || pSecNoDist.nSdiBlockType != 2 || pSecNoDist.nSdiDist != 500 || pSecNoDist.uiSectionReleased) {
+            throw new AssertionError("Unknown section distance must lock flat limit");
+        }
+
+        // 9g. Clear section resets tracker
+        stSecCtrl.rangeCamInfo = 0;
+        stSecCtrl.rangeCamSpdLimit = 0;
+        stSecCtrl.rangeCamAvgMovingSpd = 0;
+        CarrotPacket pSecCleared = buildCarrotPacket(stSecCtrl, tSec + 8000L);
+        if (stSecCtrl.sectionInsideActive || stSecCtrl.sectionAvgReleased || stSecCtrl.sectionAvgIsEstimated
+                || stSecCtrl.sectionIntegrTimeSec != 0.0 || stSecCtrl.sectionIntegrDistM != 0.0
+                || pSecCleared.nSdiBlockType != -1) {
+            throw new AssertionError("Section tracker did not reset on section clear");
+        }
+
+        // 9f. Self-calculated fallback + stationary guard
+        NavState stSecCalc = new NavState();
+        stSecCalc.nRoadLimitSpeed = 100;
+        stSecCalc.roadcate = 1;
+        stSecCalc.rangeCamInfo = 1;
+        stSecCalc.rangeCamSpdLimit = 100;
+        stSecCalc.rangeCamDist = 1800;
+        stSecCalc.posSpeedKph = 0.0;
+        for (int i = 0; i <= 3; i++) {
+            CarrotPacket pStop = buildCarrotPacket(stSecCalc, 200000L + (i * 2000L));
+            if (pStop.nSdiType != 4 || pStop.nSdiBlockType != 2 || pStop.uiSectionReleased || pStop.nSdiBlockAverageSpeed != 0) {
+                throw new AssertionError("Stationary vehicle must never trigger self-calc release");
+            }
+        }
+        NavState stSecMove = new NavState();
+        stSecMove.nRoadLimitSpeed = 100;
+        stSecMove.roadcate = 1;
+        stSecMove.rangeCamInfo = 1;
+        stSecMove.rangeCamSpdLimit = 100;
+        stSecMove.rangeCamDist = 1800;
+        stSecMove.posSpeedKph = 90.0;
+        CarrotPacket pMove = null;
+        for (int i = 0; i <= 6; i++) {
+            pMove = buildCarrotPacket(stSecMove, 300000L + (i * 1000L));
+        }
+        if (pMove == null || pMove.nSdiBlockAverageSpeed != 90 || !pMove.uiSectionAvgEstimated
+                || pMove.nSdiType != 3 || pMove.nSdiBlockType != -1 || !pMove.uiSectionReleased) {
+            throw new AssertionError("Self-calc fallback failed: avg=" + (pMove != null ? pMove.nSdiBlockAverageSpeed : -1));
+        }
+        setSectionAvgControlEnabled(false);
 
         System.out.println("SELF-TEST PASSED! Sample 7706 JSON:\n" + pkt.toJson());
         return 0;

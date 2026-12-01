@@ -1,5 +1,5 @@
 {
-  "version": "1.3.7",
+  "version": "1.3.8",
   "repository": "https://github.com/GRT47/HKG_5W_CarrotNavi.git",
   "branch": "main",
   "release_jar_url": "https://github.com/GRT47/HKG_5W_CarrotNavi/releases/latest/download/carrotbridge.jar",
@@ -7,7 +7,7 @@
   "release_panel_version": "1.2.1",
   "release_panel_zip_url": "https://github.com/GRT47/HKG_5W_CarrotNavi/releases/latest/download/carrotbridge-panel.zip",
   "release_panel_zip_sha256_url": "https://github.com/GRT47/HKG_5W_CarrotNavi/releases/latest/download/carrotbridge-panel.zip.sha256",
-  "release_notes": "[새 기능]\n• 자동 업데이트 완료 시 업데이트 내용 팝업 안내\n  - GitHub 자동 업데이트(OTA)가 적용되면 화면 중앙에 바뀐 내용을 보여주는 안내 팝업이 자동으로 표시됩니다.\n  - 20초 카운트다운 후 자동으로 닫히며, 카운트다운 버튼을 눌러 일시정지·재개하거나 대시보드 열기로 바로 이동할 수 있습니다.\n  - HMG-API 분할화면 패널 자동 업데이트가 완료된 경우에도 함께 안내됩니다.\n[수정된 문제]\n• 과속방지턱 감속 목표 속도가 설정값보다 높게 걸리던 문제 수정\n  - 기존에는 방지턱 진입 중에도 브리지가 남은 거리를 최소 60m로 고정해 매초 5회씩 전송하고 있어, 캐럿파일럿의 거리 기반 감속 목표가 설정한 방지턱 속도(예: 30~35 km/h)까지 내려가지 않고 45~50 km/h 부근에 머무르던 현상을 해결했습니다.\n  - 순정 내비가 실시간 남은 거리를 내려주는 경우 60m 하한 고정 없이 실제 거리를 그대로 전달하고, 순정 거리 값이 비어 있는 경우에도 직전 카메라 거리 혼입 없이 차속에 맞춰 자연스럽게 거리를 줄여 설정한 방지턱 속도까지 감속되도록 개선했습니다.\n  - 이전 단속 카메라를 통과한 직후 남아 있던 거리 값이 다음 방지턱에 섞여 들어가지 않도록 정리했습니다.",
+  "release_notes": "[새 기능]\n• 구간단속 평균속도 탄력제어 ON/OFF 스위치 추가\n  - 대시보드 설정 탭의 무선 · 제어 카드에서 구간단속 평균속도 탄력제어를 ON/OFF 할 수 있습니다. (기본값 OFF, 재부팅 후에도 유지)\n  - 스위치가 ON일 때 구간단속 구간에 들어가 현재 구간 평균속도가 제한속도보다 3 km/h 이상 낮으면, 구간 내 고정 제한속도 묶임을 풀어 캐럿파일럿이 원래 설정한 크루즈 목표속도까지 주행할 수 있습니다.\n  - 평균속도가 제한속도 −1 km/h 이상으로 올라오거나 시점 카메라 진입 중·거리 불명 상태일 때는 안전을 위해 즉시 제한속도 제어를 다시 걸며, 탄력 해제 중에도 종점 단속 카메라가 가까워지면 남은 거리에 맞춰 자동 감속합니다.\n  - 순정 내비가 평균속도 값을 내려주지 않는 상황에서는 5초 · 50m 이상 주행 시 차량 속도 기반 추정 평균속도로 자동 보완하며, 대시보드 상태 탭에 구간단속 · 탄력 해제 및 구간 평균 (추정) 상태를 표시합니다.",
   "files": {
     "svc/bridge-daemon.sh": {
       "remote": "package_carrotnavi_bridge/svc/bridge-daemon.sh",
