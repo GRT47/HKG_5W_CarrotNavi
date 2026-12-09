@@ -68,7 +68,7 @@ import javax.net.ssl.X509TrustManager;
  */
 public class CarrotBridgeMain {
 
-    public static final String BRIDGE_VERSION = "1.3.8";
+    public static final String BRIDGE_VERSION = "1.3.9";
     public static final long GPS_STALE_TIMEOUT_MS = 2500L;
     public static final int BUMP_HOLD_DIST_M = 6;
     public static final double BUMP_FALLBACK_START_DIST_M = 40.0;
@@ -3586,8 +3586,8 @@ public class CarrotBridgeMain {
                             }
                             String msg = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), UTF8);
                             String senderIp = pkt.getAddress().getHostAddress();
-                            WlanNetInfo wlan = readWlanNetInfo();
-                            if (isValidRemotePeerIp(senderIp, wlan.localIp) && !senderIp.equals(wlan.broadcastIp)) {
+                            List<WlanNetInfo> wlans = readAllWlanNetInfos();
+                            if (isValidRemotePeerIp(senderIp, wlans)) {
                                 discoveredCarrotIp = senderIp;
                                 discoveredCarrotTimeMs = System.currentTimeMillis();
                             }
@@ -3753,7 +3753,7 @@ public class CarrotBridgeMain {
         // 4. Main Loop: Send UDP 7706 packets at 5Hz (every 200ms)
         DatagramSocket txSock = new DatagramSocket();
         txSock.setBroadcast(true);
-        WlanNetInfo wlanInfo = readWlanNetInfo();
+        List<WlanNetInfo> wlanInfos = readAllWlanNetInfos();
         Set<String> arpPeers = new LinkedHashSet<String>();
         long lastArpScanMs = 0L;
         long lastLocationPollMs = 0L;
@@ -3783,8 +3783,8 @@ public class CarrotBridgeMain {
             }
 
             if (now - lastArpScanMs > 2500L) {
-                wlanInfo = readWlanNetInfo();
-                arpPeers = scanWlanArpPeers(wlanInfo);
+                wlanInfos = readAllWlanNetInfos();
+                arpPeers = scanWlanArpPeers(wlanInfos);
                 latestArpPeers = arpPeers;
                 lastArpScanMs = now;
             }
@@ -3801,7 +3801,15 @@ public class CarrotBridgeMain {
                 }
                 targets.addAll(arpPeers);
                 if (targets.isEmpty() || (pkt.carrotIndex % 5 == 0)) {
-                    targets.add(wlanInfo.broadcastIp);
+                    if (wlanInfos.isEmpty()) {
+                        targets.add("192.168.0.255");
+                    } else {
+                        for (WlanNetInfo w : wlanInfos) {
+                            if (w != null && !w.broadcastIp.isEmpty()) {
+                                targets.add(w.broadcastIp);
+                            }
+                        }
+                    }
                 }
                 latestTargetsStr = targets.toString();
 
@@ -3844,13 +3852,43 @@ public class CarrotBridgeMain {
     }
 
     public static final class WlanNetInfo {
+        public final String ifaceName;
         public final String localIp;
         public final String broadcastIp;
 
         public WlanNetInfo(String localIp, String broadcastIp) {
+            this("wlan0", localIp, broadcastIp);
+        }
+
+        public WlanNetInfo(String ifaceName, String localIp, String broadcastIp) {
+            this.ifaceName = (ifaceName == null || ifaceName.isEmpty()) ? "wlan0" : ifaceName;
             this.localIp = localIp == null ? "" : localIp;
             this.broadcastIp = (broadcastIp == null || broadcastIp.isEmpty()) ? "192.168.0.255" : broadcastIp;
         }
+    }
+
+    public static boolean isSupportedWlanIfaceName(String name) {
+        if (name == null || name.isEmpty()) return false;
+        return "wlan0".equals(name) || "wlan1".equals(name) || name.startsWith("rtwlan");
+    }
+
+    public static boolean isUsbWlanIfaceName(String name) {
+        return name != null && (name.startsWith("rtwlan") || "wlan1".equals(name));
+    }
+
+    private static int wlanIfaceSortRank(String name) {
+        if ("wlan0".equals(name)) return 0;
+        if (name != null && name.startsWith("rtwlan")) return 1;
+        if ("wlan1".equals(name)) return 2;
+        return 3;
+    }
+
+    private static boolean sameIpv4Prefix24(String a, String b) {
+        if (a == null || b == null) return false;
+        int da = a.lastIndexOf('.');
+        int db = b.lastIndexOf('.');
+        if (da <= 0 || db <= 0) return false;
+        return da == db && a.regionMatches(0, b, 0, da + 1);
     }
 
     public static String computeIpv4Broadcast(String ipv4, int prefixLen) {
@@ -3882,10 +3920,26 @@ public class CarrotBridgeMain {
         return !"192.168.0.1".equals(peerIp);
     }
 
-    public static WlanNetInfo readWlanNetInfo() {
+    public static boolean isValidRemotePeerIp(String peerIp, List<WlanNetInfo> wlans) {
+        if (peerIp == null || peerIp.isEmpty()) return false;
+        if (peerIp.startsWith("127.") || "0.0.0.0".equals(peerIp) || "255.255.255.255".equals(peerIp)) {
+            return false;
+        }
+        if (wlans == null || wlans.isEmpty()) {
+            return !"192.168.0.1".equals(peerIp);
+        }
+        for (WlanNetInfo w : wlans) {
+            if (w == null) continue;
+            if (!w.localIp.isEmpty() && peerIp.equals(w.localIp)) return false;
+            if (!w.broadcastIp.isEmpty() && peerIp.equals(w.broadcastIp)) return false;
+        }
+        return true;
+    }
+
+    private static WlanNetInfo extractWlanNetInfo(NetworkInterface ni) {
+        if (ni == null) return null;
+        String name = ni.getName();
         try {
-            NetworkInterface ni = NetworkInterface.getByName("wlan0");
-            if (ni == null) return new WlanNetInfo("", "192.168.0.255");
             List<InterfaceAddress> ifAddrs = ni.getInterfaceAddresses();
             if (ifAddrs != null) {
                 for (InterfaceAddress ia : ifAddrs) {
@@ -3904,7 +3958,7 @@ public class CarrotBridgeMain {
                         if (bcast.isEmpty()) {
                             bcast = computeIpv4Broadcast(ip, 24);
                         }
-                        return new WlanNetInfo(ip, bcast);
+                        return new WlanNetInfo(name, ip, bcast);
                     }
                 }
             }
@@ -3913,46 +3967,124 @@ public class CarrotBridgeMain {
                 InetAddress a = addrs.nextElement();
                 if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
                     String ip = a.getHostAddress();
-                    return new WlanNetInfo(ip, computeIpv4Broadcast(ip, 24));
+                    return new WlanNetInfo(name, ip, computeIpv4Broadcast(ip, 24));
                 }
             }
         } catch (Throwable ignored) {
         }
-        return new WlanNetInfo("", "192.168.0.255");
+        return null;
+    }
+
+    public static List<WlanNetInfo> readAllWlanNetInfos() {
+        List<WlanNetInfo> out = new ArrayList<WlanNetInfo>();
+        Set<String> seen = new LinkedHashSet<String>();
+        try {
+            java.util.Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface ni = ifaces.nextElement();
+                if (ni == null) continue;
+                String name = ni.getName();
+                if (!isSupportedWlanIfaceName(name) || !seen.add(name)) continue;
+                WlanNetInfo info = extractWlanNetInfo(ni);
+                if (info != null && !info.localIp.isEmpty()) {
+                    out.add(info);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (out.isEmpty()) {
+            String[] candidates = new String[]{"wlan0", "rtwlan0", "rtwlan1", "wlan1"};
+            for (String cand : candidates) {
+                if (!seen.add(cand)) continue;
+                try {
+                    WlanNetInfo info = extractWlanNetInfo(NetworkInterface.getByName(cand));
+                    if (info != null && !info.localIp.isEmpty()) {
+                        out.add(info);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (out.size() > 1) {
+            Collections.sort(out, new java.util.Comparator<WlanNetInfo>() {
+                @Override
+                public int compare(WlanNetInfo a, WlanNetInfo b) {
+                    int ra = wlanIfaceSortRank(a.ifaceName);
+                    int rb = wlanIfaceSortRank(b.ifaceName);
+                    if (ra != rb) return ra < rb ? -1 : 1;
+                    return a.ifaceName.compareTo(b.ifaceName);
+                }
+            });
+        }
+        return out;
+    }
+
+    public static WlanNetInfo selectPrimaryWlanNetInfo(List<WlanNetInfo> infos, String peerIp) {
+        if (infos == null || infos.isEmpty()) {
+            return new WlanNetInfo("wlan0", "", "192.168.0.255");
+        }
+        if (peerIp != null && !peerIp.isEmpty()) {
+            for (WlanNetInfo w : infos) {
+                if (w != null && !w.localIp.isEmpty() && sameIpv4Prefix24(peerIp, w.localIp)) {
+                    return w;
+                }
+            }
+        }
+        return infos.get(0);
+    }
+
+    public static WlanNetInfo readWlanNetInfo() {
+        return readWlanNetInfo(discoveredCarrotIp);
+    }
+
+    public static WlanNetInfo readWlanNetInfo(String preferredPeerIp) {
+        return selectPrimaryWlanNetInfo(readAllWlanNetInfos(), preferredPeerIp);
     }
 
     private static Set<String> scanWlanArpPeers() {
-        return scanWlanArpPeers(readWlanNetInfo());
+        return scanWlanArpPeers(readAllWlanNetInfos());
     }
 
     private static Set<String> scanWlanArpPeers(WlanNetInfo wlan) {
+        if (wlan == null) return scanWlanArpPeers(Collections.<WlanNetInfo>emptyList());
+        return scanWlanArpPeers(Collections.singletonList(wlan));
+    }
+
+    static Set<String> parseWlanArpPeers(List<String> arpLines, List<WlanNetInfo> wlans) {
         Set<String> peers = new LinkedHashSet<String>();
+        if (arpLines == null || arpLines.isEmpty()) return peers;
+        for (String line : arpLines) {
+            if (line == null || line.startsWith("IP address")) continue;
+            String[] parts = line.trim().split("\\s+");
+            if (parts.length >= 6) {
+                String ip = parts[0];
+                String flags = parts[2];
+                String dev = parts[5];
+                if (isSupportedWlanIfaceName(dev) && !"0x0".equals(flags)
+                        && isValidRemotePeerIp(ip, wlans)) {
+                    peers.add(ip);
+                }
+            }
+        }
+        return peers;
+    }
+
+    private static Set<String> scanWlanArpPeers(List<WlanNetInfo> wlans) {
         File arp = new File("/proc/net/arp");
-        if (!arp.exists()) return peers;
-        String localIp = wlan != null ? wlan.localIp : "";
-        String bcastIp = wlan != null ? wlan.broadcastIp : "";
+        if (!arp.exists()) return new LinkedHashSet<String>();
+        List<String> lines = new ArrayList<String>();
         BufferedReader br = null;
         try {
             br = new BufferedReader(new InputStreamReader(new FileInputStream(arp), UTF8));
             String line;
             while ((line = br.readLine()) != null) {
-                if (line.startsWith("IP address")) continue;
-                String[] parts = line.trim().split("\\s+");
-                if (parts.length >= 6) {
-                    String ip = parts[0];
-                    String flags = parts[2];
-                    String dev = parts[5];
-                    if ("wlan0".equals(dev) && !"0x0".equals(flags)
-                            && isValidRemotePeerIp(ip, localIp) && !ip.equals(bcastIp)) {
-                        peers.add(ip);
-                    }
-                }
+                lines.add(line);
             }
         } catch (Exception ignored) {
         } finally {
             if (br != null) try { br.close(); } catch (Exception ignored) {}
         }
-        return peers;
+        return parseWlanArpPeers(lines, wlans);
     }
 
     /** Snapshot of the "연결" (Connection) card shared by the full dashboard and HMG-API split-screen widget. */
@@ -3963,6 +4095,7 @@ public class CarrotBridgeMain {
         public boolean radioOn;
         public boolean hotspotPaused;
         public String commaIp = "";
+        public String wlanIface = "";
         public String wlanIp = "";
         public int routePts;
         public int commaTone;
@@ -3982,18 +4115,19 @@ public class CarrotBridgeMain {
         public String signature() {
             return commaTone + "|" + commaValue + "|" + commaSub + "|"
                     + gpsTone + "|" + gpsValue + "|" + gpsSub + "|" + gpsMeterPct + "|"
-                    + radioTone + "|" + radioIcon + "|" + radioValue + "|" + radioSub;
+                    + radioTone + "|" + radioIcon + "|" + wlanIface + "|" + radioValue + "|" + radioSub;
         }
     }
 
     public static PanelSnapshot buildPanelSnapshot(NavState st, String installDir, int arpPeerCount, long nowMs) {
-        String ip = readWlanNetInfo().localIp;
-        boolean apMode = StatusDashboardOverlay.isSoftApMode(ip);
+        WlanNetInfo primaryWlan = readWlanNetInfo(discoveredCarrotIp);
+        String ip = primaryWlan.localIp;
+        boolean apMode = StatusDashboardOverlay.isSoftApMode(primaryWlan);
         String bootMode = StatusDashboardOverlay.currentBootWirelessMode(installDir);
         boolean hotspotPaused = new File(HOTSPOT_PAUSE_FILE_PATH).isFile() && "ap".equals(bootMode);
         return buildPanelSnapshot(
                 st, nowMs, commaTxEnabled, discoveredCarrotIp, discoveredCarrotTimeMs,
-                carrotVEgoKph, latestRoutePointsCount, ip, apMode, arpPeerCount, hotspotPaused);
+                carrotVEgoKph, latestRoutePointsCount, primaryWlan.ifaceName, ip, apMode, arpPeerCount, hotspotPaused);
     }
 
     public static PanelSnapshot buildPanelSnapshot(NavState st, long nowMs,
@@ -4001,9 +4135,21 @@ public class CarrotBridgeMain {
                                                    double egoKph, int routePts,
                                                    String wlanIpRaw, boolean apMode, int arpPeerCount,
                                                    boolean hotspotPaused) {
+        return buildPanelSnapshot(
+                st, nowMs, txOn, commaIpRaw, commaSeenMs, egoKph, routePts,
+                "wlan0", wlanIpRaw, apMode, arpPeerCount, hotspotPaused);
+    }
+
+    public static PanelSnapshot buildPanelSnapshot(NavState st, long nowMs,
+                                                   boolean txOn, String commaIpRaw, long commaSeenMs,
+                                                   double egoKph, int routePts,
+                                                   String wlanIfaceRaw, String wlanIpRaw, boolean apMode, int arpPeerCount,
+                                                   boolean hotspotPaused) {
         PanelSnapshot p = new PanelSnapshot();
         String commaIp = commaIpRaw == null ? "" : commaIpRaw;
+        String iface = (wlanIfaceRaw == null || wlanIfaceRaw.isEmpty()) ? "wlan0" : wlanIfaceRaw;
         String ip = wlanIpRaw == null ? "" : wlanIpRaw;
+        boolean usbWifi = isUsbWlanIfaceName(iface);
         boolean commaAlive = txOn && !commaIp.isEmpty() && (nowMs - commaSeenMs) < 30000L;
         int commaTone = !txOn ? StatusDashboardOverlay.TONE_OFF
                 : (commaAlive ? StatusDashboardOverlay.TONE_OK : StatusDashboardOverlay.TONE_WARN);
@@ -4020,6 +4166,7 @@ public class CarrotBridgeMain {
         p.radioOn = radioOn;
         p.hotspotPaused = hotspotPaused;
         p.commaIp = commaIp;
+        p.wlanIface = iface;
         p.wlanIp = ip;
         p.routePts = routePts;
         p.commaTone = commaTone;
@@ -4043,7 +4190,11 @@ public class CarrotBridgeMain {
         p.gpsMeterPct = gpsSatMeterPct(st, nowMs);
 
         p.radioIcon = radioIcon;
-        p.radioValue = apMode ? "핫스팟(AP)" : (ip.isEmpty() ? "꺼짐" : "WiFi(Client)");
+        if (usbWifi) {
+            p.radioValue = apMode ? "USB 핫스팟" : (ip.isEmpty() ? "꺼짐" : "USB WiFi");
+        } else {
+            p.radioValue = apMode ? "핫스팟(AP)" : (ip.isEmpty() ? "꺼짐" : "WiFi(Client)");
+        }
         String radioDetail;
         if (apMode) {
             radioDetail = (ip.isEmpty() ? "" : ip + " · ") + "접속 기기 " + Math.max(0, arpPeerCount) + "대";
@@ -4101,6 +4252,8 @@ public class CarrotBridgeMain {
         sb.append("  \"radioIcon\": \"").append(escapeJson(panel.radioIcon)).append("\",\n");
         sb.append("  \"radioValue\": \"").append(escapeJson(panel.radioValue)).append("\",\n");
         sb.append("  \"radioSub\": \"").append(escapeJson(panel.radioSub)).append("\",\n");
+        sb.append("  \"wlanIface\": \"").append(escapeJson(panel.wlanIface)).append("\",\n");
+        sb.append("  \"wlanIp\": \"").append(escapeJson(panel.wlanIp)).append("\",\n");
         sb.append("  \"lastPacket\": ").append(lastPacketJson).append("\n");
         sb.append("}\n");
         return sb.toString();
@@ -6399,6 +6552,36 @@ public class CarrotBridgeMain {
             return "192.168.0.1".equals(wlanIp);
         }
 
+        static boolean isSoftApMode(WlanNetInfo wlan) {
+            if (wlan == null || "wlan0".equals(wlan.ifaceName)) {
+                return isSoftApMode(wlan != null ? wlan.localIp : "");
+            }
+            if (isUsbWlanIfaceName(wlan.ifaceName)) {
+                try {
+                    File pidFile = new File("/data/local/tmp/usbwifi_hotspot/hostapd.pid");
+                    if (pidFile.isFile()) {
+                        String pid = readFirstLineQuick(pidFile);
+                        if (pid != null) {
+                            pid = pid.trim();
+                            if (!pid.isEmpty() && new File("/proc/" + pid).isDirectory()) {
+                                return true;
+                            }
+                        }
+                    }
+                    File apState = new File("/data/local/tmp/usbwifi_hotspot/ap_rules.state");
+                    if (apState.isFile()) {
+                        String first = readFirstLineQuick(apState);
+                        if (first != null && ("RULE_IFACE=" + wlan.ifaceName).equals(first.trim())) {
+                            return true;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                return "192.168.43.1".equals(wlan.localIp) || "192.168.0.1".equals(wlan.localIp);
+            }
+            return isSoftApMode(wlan.localIp);
+        }
+
         /** "ap" | "wifi" | "off" from config/hotspot_auto.conf + config/wifi_auto.conf. */
         private static String currentBootWirelessMode() {
             return currentBootWirelessMode(installDir);
@@ -7495,6 +7678,8 @@ public class CarrotBridgeMain {
                 int gpsState = panel.gpsState;
                 int gpsTone = panel.gpsTone;
                 String ip = panel.wlanIp;
+                String wlanIface = (panel.wlanIface == null || panel.wlanIface.isEmpty()) ? "wlan0" : panel.wlanIface;
+                boolean usbWifi = isUsbWlanIfaceName(wlanIface);
                 boolean apMode = panel.apMode;
                 boolean radioOn = panel.radioOn;
                 String radioIcon = panel.radioIcon;
@@ -7509,7 +7694,9 @@ public class CarrotBridgeMain {
                 d.gpsChipKey = applyChipTone(u, d.gpsChip, d.gpsChipIcon, d.gpsChipText, "satellite", gpsTone, d.gpsChipKey);
                 setTextIfChanged(d.gpsChipText, formatGpsSatUsedText(st, now));
                 d.radioChipKey = applyChipTone(u, d.radioChip, d.radioChipIcon, d.radioChipText, radioIcon, radioTone, d.radioChipKey);
-                setTextIfChanged(d.radioChipText, apMode ? "핫스팟" : (ip.isEmpty() ? "꺼짐" : "WiFi"));
+                setTextIfChanged(d.radioChipText,
+                        usbWifi ? (apMode ? "USB AP" : (ip.isEmpty() ? "꺼짐" : "USB WiFi"))
+                                : (apMode ? "핫스팟" : (ip.isEmpty() ? "꺼짐" : "WiFi")));
 
                 int health = computeDashHealth(txOn, commaAlive, gpsState);
                 String healthKey = "h" + health;
@@ -7676,7 +7863,7 @@ public class CarrotBridgeMain {
                     setTextIfChanged(d.updateHint, versionText);
 
                     // ---------- 설정: diagnostics ----------
-                    setTextIfChanged(d.diagIp, ip.isEmpty() ? "연결 없음" : ip + (apMode ? " (wlan0 · AP)" : " (wlan0 · WiFi)"));
+                    setTextIfChanged(d.diagIp, ip.isEmpty() ? "연결 없음" : ip + " (" + wlanIface + (apMode ? " · AP)" : " · WiFi)"));
                     setTextIfChanged(d.diagComma, !txOn ? "전송 꺼짐" : (commaAlive ? commaIp : "찾는 중"));
                     setTextColor(d.diagComma, commaAlive ? C_TEXT : C_WARN);
                     String targets = latestTargetsStr == null ? "" : latestTargetsStr.replace("[", "").replace("]", "");
@@ -7689,7 +7876,10 @@ public class CarrotBridgeMain {
                     }
                     setTextIfChanged(d.diagGpsStatus, formatGpsDiagStatus(st, now));
                     setTextIfChanged(d.diagGpsPos, formatGpsPosition(st, now));
-                    setTextIfChanged(d.diagRadio, (apMode ? "핫스팟(AP) · " : (ip.isEmpty() ? "" : "WiFi(Client) · ")) + radioDetail);
+                    String radioPrefix = usbWifi
+                            ? (apMode ? "USB 핫스팟(AP) · " : (ip.isEmpty() ? "" : "USB WiFi(Client) · "))
+                            : (apMode ? "핫스팟(AP) · " : (ip.isEmpty() ? "" : "WiFi(Client) · "));
+                    setTextIfChanged(d.diagRadio, radioPrefix + radioDetail);
                     setTextIfChanged(d.diagBridge, txOn ? ("UDP 7706 · 5Hz · #" + pkt.carrotIndex) : "전송 일시정지");
                     updateSystemResourceBadge(now);
                     setTextIfChanged(d.diagCpu, cachedCpuText);
@@ -9459,6 +9649,102 @@ public class CarrotBridgeMain {
             throw new AssertionError("Self-calc fallback failed: avg=" + (pMove != null ? pMove.nSdiBlockAverageSpeed : -1));
         }
         setSectionAvgControlEnabled(false);
+
+        // 10. Test USB Wi-Fi (rtwlan0 / rtwlan1 / wlan1) multi-interface support (v1.3.9)
+        if (!isSupportedWlanIfaceName("wlan0")
+                || !isSupportedWlanIfaceName("rtwlan0")
+                || !isSupportedWlanIfaceName("rtwlan1")
+                || !isSupportedWlanIfaceName("wlan1")
+                || isSupportedWlanIfaceName("rmnet0")
+                || isSupportedWlanIfaceName("eth0")
+                || isSupportedWlanIfaceName("lo")
+                || isSupportedWlanIfaceName("p2p0")) {
+            throw new AssertionError("isSupportedWlanIfaceName mismatch");
+        }
+        if (isUsbWlanIfaceName("wlan0")
+                || !isUsbWlanIfaceName("rtwlan0")
+                || !isUsbWlanIfaceName("rtwlan1")
+                || !isUsbWlanIfaceName("wlan1")) {
+            throw new AssertionError("isUsbWlanIfaceName mismatch");
+        }
+
+        List<WlanNetInfo> singleRtwlan1 = Collections.singletonList(
+                new WlanNetInfo("rtwlan1", "10.100.10.101", "10.100.10.255"));
+        WlanNetInfo selSingle = selectPrimaryWlanNetInfo(singleRtwlan1, "");
+        if (!"rtwlan1".equals(selSingle.ifaceName)
+                || !"10.100.10.101".equals(selSingle.localIp)
+                || !"10.100.10.255".equals(selSingle.broadcastIp)) {
+            throw new AssertionError("selectPrimaryWlanNetInfo single rtwlan1 mismatch");
+        }
+
+        List<WlanNetInfo> dualWlans = Arrays.asList(
+                new WlanNetInfo("wlan0", "192.168.0.1", "192.168.0.255"),
+                new WlanNetInfo("rtwlan1", "10.100.10.101", "10.100.10.255"));
+        if (!"wlan0".equals(selectPrimaryWlanNetInfo(dualWlans, "").ifaceName)
+                || !"rtwlan1".equals(selectPrimaryWlanNetInfo(dualWlans, "10.100.10.200").ifaceName)
+                || !"wlan0".equals(selectPrimaryWlanNetInfo(dualWlans, "192.168.0.103").ifaceName)) {
+            throw new AssertionError("selectPrimaryWlanNetInfo peer affinity mismatch");
+        }
+        WlanNetInfo emptyFallback = selectPrimaryWlanNetInfo(Collections.<WlanNetInfo>emptyList(), "");
+        if (!"wlan0".equals(emptyFallback.ifaceName) || !"".equals(emptyFallback.localIp)
+                || !"192.168.0.255".equals(emptyFallback.broadcastIp)) {
+            throw new AssertionError("selectPrimaryWlanNetInfo empty fallback mismatch");
+        }
+
+        if (isValidRemotePeerIp("10.100.10.101", dualWlans)
+                || isValidRemotePeerIp("10.100.10.255", dualWlans)
+                || isValidRemotePeerIp("192.168.0.1", dualWlans)
+                || isValidRemotePeerIp("127.0.0.1", dualWlans)
+                || !isValidRemotePeerIp("10.100.10.200", dualWlans)
+                || !isValidRemotePeerIp("192.168.0.103", dualWlans)) {
+            throw new AssertionError("isValidRemotePeerIp multi-iface mismatch");
+        }
+
+        List<String> arpSample = Arrays.asList(
+                "IP address       HW type     Flags       HW address            Mask     Device",
+                "192.168.0.103    0x1         0x2         aa:bb:cc:dd:ee:01     *        wlan0",
+                "192.168.43.50    0x1         0x2         aa:bb:cc:dd:ee:02     *        rtwlan0",
+                "10.100.10.200    0x1         0x2         aa:bb:cc:dd:ee:03     *        rtwlan1",
+                "10.100.10.201    0x1         0x0         00:00:00:00:00:00     *        rtwlan1",
+                "10.100.10.101    0x1         0x2         aa:bb:cc:dd:ee:04     *        rtwlan1",
+                "10.58.184.218    0x1         0x2         aa:bb:cc:dd:ee:05     *        rmnet0",
+                "192.168.0.123    0x1         0x2         aa:bb:cc:dd:ee:06     *        eth0");
+        Set<String> parsedArp = parseWlanArpPeers(arpSample, dualWlans);
+        if (parsedArp.size() != 3
+                || !parsedArp.contains("192.168.0.103")
+                || !parsedArp.contains("192.168.43.50")
+                || !parsedArp.contains("10.100.10.200")
+                || parsedArp.contains("10.100.10.201")
+                || parsedArp.contains("10.100.10.101")
+                || parsedArp.contains("10.58.184.218")
+                || parsedArp.contains("192.168.0.123")) {
+            throw new AssertionError("parseWlanArpPeers multi-iface mismatch: " + parsedArp);
+        }
+
+        PanelSnapshot pUsbSta = buildPanelSnapshot(
+                stPanel3d, nowV2 + 50L, true, "10.100.10.200", nowV2, 60.0, 0,
+                "rtwlan1", "10.100.10.101", false, 1, false);
+        if (!"rtwlan1".equals(pUsbSta.wlanIface)
+                || !"USB WiFi".equals(pUsbSta.radioValue)
+                || !"wifi".equals(pUsbSta.radioIcon)
+                || !"10.100.10.101".equals(pUsbSta.radioSub)) {
+            throw new AssertionError("PanelSnapshot USB STA mismatch: " + pUsbSta.signature());
+        }
+        PanelSnapshot pUsbAp = buildPanelSnapshot(
+                stPanel3d, nowV2 + 50L, true, "192.168.43.10", nowV2, 60.0, 0,
+                "rtwlan1", "192.168.43.1", true, 1, false);
+        if (!"rtwlan1".equals(pUsbAp.wlanIface)
+                || !"USB 핫스팟".equals(pUsbAp.radioValue)
+                || !"hotspot".equals(pUsbAp.radioIcon)
+                || !"192.168.43.1 · 접속 기기 1대".equals(pUsbAp.radioSub)) {
+            throw new AssertionError("PanelSnapshot USB AP mismatch: " + pUsbAp.signature());
+        }
+        String usbStatusJson = buildStatusJsonString(stPanel3d, pkt.toJson(), new LinkedHashSet<String>(), pUsbSta);
+        if (!usbStatusJson.contains("\"wlanIface\": \"rtwlan1\"")
+                || !usbStatusJson.contains("\"wlanIp\": \"10.100.10.101\"")
+                || !usbStatusJson.contains("\"radioValue\": \"USB WiFi\"")) {
+            throw new AssertionError("Status JSON missing USB Wi-Fi fields: " + usbStatusJson);
+        }
 
         System.out.println("SELF-TEST PASSED! Sample 7706 JSON:\n" + pkt.toJson());
         return 0;
