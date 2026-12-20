@@ -47,25 +47,25 @@
      - 무선 모드 진단: `wireless_state.txt`(무선 모드 설정 파일, STA/AP 상태, 관련 시스템 속성, `hostapd`/`wpa_supplicant`/`dnsmasq` 프로세스), `logcat_wifi_recent.txt`(`WifiService`/`WifiStateMachine`/`WifiSettings`/`CarrotBridge`)
      - 브릿지·네트워크: `carrotbridge_status.json`, `carrotbridge_svc.log`, `carrotbridge_updater.log`, `getprop.txt`, `ip_addr.txt`, `ip_route_all.txt`, `ip_rule.txt`, `arp_table.txt`, `dumpsys_connectivity.txt`, `hmgapi_state.json`, `hmgapi_log_recent.txt`
 
-5. **MAP 버튼 3연타 & NEMESIS 대시보드 상태 오버레이 (`StatusDashboardOverlay`, 대시보드 v2)**
-   - 전면 물리 `MAP` 버튼을 연속 3번 누르거나(`ivi_mode_broadcast` `KEYCODE_SHORTCUT_MAP` / `com.hkmc.intent.action.MAP_SHORTCUT` 감지), NEMESIS 대시보드에서 `CarrotNavi 7706 Bridge`를 선택하면 **전체화면(1920×720, 1280×480dp) 상태 대시보드**가 즉시 표시됨 (다시 MAP 3연타 또는 `닫기`로 닫힘, 항상 `상태` 탭으로 열림)
-   - **상단 바**: 패키지 버전·업데이트 상태(`v1.3.9 · 최신`), `상태 | 설정` 탭, 상태 아이콘 3개(콤마 기기 IP / 차량 GPS 사용 위성 수 `9기` / 무선 `핫스팟`·`WiFi`·`USB AP`·`USB WiFi`, 색상: 초록 정상 · 파랑 추측항법(DR)·무선 · 노랑 확인 필요 · 회색 꺼짐), 종합 상태(`정상` / `확인 필요` / `전송 꺼짐`), 자동 닫힘 카운터(`58초 후 닫힘`, 터치 시 `일시정지`/`재개`, 다시 열면 초기화), 닫기 버튼
-   - **상태 탭**
-     - **경로 안내**: 회전 아이콘(좌·우·완만한 좌우·U턴·회전교차로·톨게이트·도착), 남은 거리, 회전명, 한글 교차로명, 진행 막대, 다음 안내, 목적지까지 거리·시간 (미안내 시 `경로 안내 없음` 표시)
-     - **속도·단속**: 제한속도 표지판, 도로 종별, 현재 차속, 전방 단속카메라/방지턱 거리 또는 구간단속 남은 거리·구간 평균속도(탄력 해제 여부·추정값 표시 포함)
-     - **연결**: 콤마 기기(연결 IP·수신 차속·`TCP 7709` 경로 포인트 수), 차량 GPS(`위성 3D · 9기` / `터널 DR · 0기` / `대기 중 · 0/5기`, 사용/관측 위성 수·최대 신호, 위성 사용 비율 막대), 무선(내장 `wlan0` 및 USB 무선랜 `rtwlan0`/`rtwlan1` 자동 인식, IP, 접속 기기 수)
-   - **설정 탭**
-     - **무선·제어**: `부팅 시 무선 모드` 3단 선택(`핫스팟(AP)` / `WiFi(Client)` / `끄기(수동)`)과 모드별 설명, `콤마 데이터 전송` ON/OFF 스위치, `구간단속 평균속도 탄력제어` ON/OFF 스위치(기본 OFF, 평균속도가 제한속도보다 충분히 낮을 때 크루즈 목표속도까지 제한을 풀고 종점 카메라·평균속도 상승 시 자동 감속 복귀)
-     - **바로가기**: `[핫스팟(AP) 설정]`(`com.hkmc.wifisettings/.WifiHotspot`), `[WiFi(Client) 설정]`(`com.hkmc.wifisettings/.WifiClientSettings`), `[엔지니어링 WiFi]`(`com.hkmc.system.app.engineering/.module.WifiInfo`), `[업데이트]`(GitHub 최신 버전 확인), `[TBT 정밀 덤프]`
+5. **MAP 버튼 3연타 & NEMESIS 대시보드 상태 오버레이 (`StatusDashboardOverlay`, 시안 E · Bento 타일)**
+   - 전면 물리 `MAP` 버튼을 연속 3번 누르거나(`ivi_mode_broadcast` `KEYCODE_SHORTCUT_MAP` / `com.hkmc.intent.action.MAP_SHORTCUT` 감지), NEMESIS 대시보드에서 `CarrotNavi 7706 Bridge`를 선택하면 **전체화면(1920×720, 1280×480dp) 상태 대시보드**가 즉시 표시됨 (다시 MAP 3연타 또는 `닫기`로 닫힘, 항상 `타일 홈` 탭으로 열리며 좁은 분할화면 폭 `1050dp` 미만에서는 우측 열을 자동 접고 상단 상태 점으로 전환)
+   - **상단 바**: 패키지 버전·업데이트 상태(`v1.3.10 · 최신`), `타일 홈 | 무선 · 도구` 탭, 분할화면 전용 컴팩트 상태 점(`● IP · ● GPS · ● 무선`), 종합 상태(`정상` / `확인 필요` / `전송 꺼짐`), 자동 닫힘 카운터(`58초 후 닫힘`, 터치 시 `일시정지`/`재개`, 다시 열면 초기화), 닫기 버튼
+   - **타일 홈 탭**
+     - **주행·단속 히어로 타일**: 제한속도 원형 표지(평상시 파란색 `#2B7DE9` · 이벤트 활성 시 빨간색 `#C93A3A`), 한국 도로표지판 스타일 심볼(고정식 카메라 · 이동식 카메라 · 신호과속단속카메라 · 과속방지턱 · 어린이보호구역 · 구간단속), 남은 거리/진행 막대, 동시 방지턱·보호구역 알림 스트립, 현재 차속, 구간 평균속도(탄력 해제 여부·추정값·콤마 `AutoNaviSpeedSafetyFactor` 반영 적용 속도 표시 포함)
+     - **경로 안내 바**: 회전 아이콘(좌·우·완만한 좌우·U턴·회전교차로·톨게이트·도착), 남은 거리, 회전명, 한글 교차로명, 다음 안내, 목적지까지 거리·시간 (미안내 시 `경로 안내 없음` 표시)
+     - **우측 연결 열**: 콤마 기기(연결 IP·수신 차속·`TCP 7709` 경로 포인트 수), 차량 GPS(`위성 3D · 9기` / `터널 DR · 0기` / `대기 중 · 0/5기`, 사용/관측 위성 수·최대 신호, 위성 사용 비율 막대), 무선(내장 `wlan0` 및 USB 무선랜 `rtwlan0`/`rtwlan1` 자동 인식, IP, 접속 기기 수)
+   - **무선 · 도구 탭**
+     - **무선·제어**: `부팅 시 무선 모드` 3단 선택(`핫스팟(AP)` / `WiFi(Client)` / `끄기(수동)`)과 모드별 설명, `콤마 데이터 전송` ON/OFF 스위치, `구간단속 평균속도 탄력제어` ON/OFF 스위치(기본 OFF, 콤마 `AutoNaviSpeedSafetyFactor`(%) 자동 연동), `방지턱 감지 시 예상 거리` `−`/`+` 및 `40·60·80·100·120m` 원탭 프리셋(기본 `40m`, `20~150m`, `10m` 단위 — 헤드유닛이 방지턱 남은 거리를 내려주지 않을 때 사용하며 값이 클수록 감속을 늦게 시작)
+     - **바로가기 타일**: `[핫스팟(AP) 설정]`(`com.hkmc.wifisettings/.WifiHotspot`), `[WiFi(Client) 설정]`(`com.hkmc.wifisettings/.WifiClientSettings`), `[엔지니어링 WiFi]`(`com.hkmc.system.app.engineering/.module.WifiInfo`), `[업데이트]`(GitHub 최신 버전 확인), `[TBT 정밀 덤프]`
      - **점검 정보**: 이 기기 IP, 콤마 기기, 전송 대상, 경로 전송(`TCP 7709`), GPS 상태(사용/관측 위성·`dB-Hz`), GPS 위치·방위, 무선 상태, 브릿지(`UDP 7706` 패킷 번호), CPU 온도·사용률, RAM
-   - 아이콘은 이모지 대신 `ShapeDrawable(PathShape)` 선 아이콘으로 그려 Android 4.4(API 19)에서도 동일하게 표시
+   - 아이콘과 도로표지판 심볼은 이모지 대신 `ShapeDrawable(PathShape)` / `Bitmap` 벡터 드로잉으로 그려 Android 4.4(API 19)에서도 동일하게 표시
 
-6. **HMG-API 순정 앱 메뉴 · 사용자 버튼(★) · 분할화면 · WiFi(Client)+LTE 공존 (`package_hmgapi_panel`, v1.2.1)**
+6. **HMG-API 순정 앱 메뉴 · 사용자 버튼(★) · 분할화면 · WiFi(Client)+LTE 공존 (`package_hmgapi_panel`, v1.2.2)**
    - `Open-HMG/HMG-API`(`>= 1.0.0`)가 설치된 차량에서 순정 **전체 앱 목록**과 **사용자 버튼(★)** 선택지에 **`CarrotNavi`** 를 추가하고, 순정 `설정 → 화면 → 분할 화면` 목록에 **`CarrotNavi`** 페이지를 추가하는 애드온 모드(`carrotbridge-panel.zip`)
-   - 연결 카드 3종(콤마 기기 · 차량 GPS 및 위성 사용 막대 · 무선)을 순정 우측 분할화면(`com.mobis.splitscreen.right`)에 실시간 표시하며, 분할화면 카드·앱 아이콘·사용자 버튼(★) 어느 쪽을 눌러도 전체화면 대시보드가 열림
+   - 대시보드와 동일한 **시안 E(웜 차콜 Bento 타일 · 파란/빨간 제한속도 원형 · 도로표지판 이벤트 심볼)** 디자인으로 주행·단속 이벤트 히어로 카드, `콤마` · `무선` 2열 타일, `차량 GPS` 위성 막대, `탄력제어 · 적용율 · 방지턱` 설정 요약을 순정 우측 분할화면(`com.mobis.splitscreen.right`)에 실시간 표시하며, 분할화면 카드·앱 아이콘·사용자 버튼(★) 어느 쪽을 눌러도 전체화면 대시보드가 열림
    - **WiFi(Client) 연결 시 LTE 기본 회선 유지 (`keep_lte_on_wifi`, 기본 ON)**: `system_server` `ConnectivityService` 훅(`CarrotWifiLteHook`)으로 부팅 중 `wlan0`이 LTE보다 먼저 붙거나 일시 장애/페일오버가 발생해도 `wlan0`을 보조 링크로만 유지하고 클라이언트 연결 동안 `wlan0` IPv6 RA 경로를 차단해 `rmnet0`(`TYPE_MOBILE`) 기본 회선·DNS를 보호함 (WiFi 해제 시 `wlan0` IPv6 재활성화; 콤마 통신과 순정 `HKMC_MusicStreaming`·블루링크 동시 사용 가능, HMG-API 앱에서 설정 토글 가능)
    - **OTA 자동 설치·업데이트**: `/system/bin/hmgapid`가 감지되면 브릿지 OTA 확인 시 `carrotbridge-panel.zip`을 자동으로 다운로드·설치·적용. HMG-API 미설치 차량은 무시하고, 나중에 HMG-API를 설치하면 그다음 내비 ON 확인 때 자동으로 추가됨. 사용자가 HMG-API 앱에서 모드를 OFF(`.disabled`)해 둔 상태는 그대로 유지하며, 최초 등록 후 순정 `설정 → 화면 → 분할 화면`에서 `CarrotNavi` 체크만 1회 켜면 화면에 표시됨 (훅·앱 아이콘 최초 로드는 1회 재부팅 후 적용)
-   - **수동 USB 설치**: 인터넷 없이 설치할 경우 USB 루트 `HMGAPI/updates/` 폴더에 `carrotbridge-panel-1.2.1.zip` 복사 → 헤드유닛 `HMG-API` 앱 **Check USB updates** → 설치 후 **Apply changes** → 재부팅 후 순정 앱 목록·사용자 버튼(★)·분할화면 설정 확인
+   - **수동 USB 설치**: 인터넷 없이 설치할 경우 USB 루트 `HMGAPI/updates/` 폴더에 `carrotbridge-panel-1.2.2.zip` 복사 → 헤드유닛 `HMG-API` 앱 **Check USB updates** → 설치 후 **Apply changes** → 재부팅 후 순정 앱 목록·사용자 버튼(★)·분할화면 설정 확인
 
 ---
 
@@ -75,7 +75,7 @@
 # CarrotNavi 7706 Bridge 패키지 및 USB 번들(HKG_5W_CarrotNavi_USB.zip) 빌드
 python package_carrotnavi_bridge/build_package.py
 
-# HMG-API 순정 앱 메뉴·사용자 버튼(★)·분할화면 모드(carrotbridge-panel-1.2.1.zip) 빌드
+# HMG-API 순정 앱 메뉴·사용자 버튼(★)·분할화면 모드(carrotbridge-panel-1.2.2.zip) 빌드
 python package_hmgapi_panel/build_mod.py
 
 # Engineering WiFi Info 단독 패키지 빌드

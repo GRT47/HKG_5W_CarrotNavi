@@ -34,6 +34,7 @@ import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -68,14 +69,21 @@ import javax.net.ssl.X509TrustManager;
  */
 public class CarrotBridgeMain {
 
-    public static final String BRIDGE_VERSION = "1.3.9";
+    public static final String BRIDGE_VERSION = "1.3.10";
     public static final long GPS_STALE_TIMEOUT_MS = 2500L;
     public static final int BUMP_HOLD_DIST_M = 6;
+    public static final int BUMP_FALLBACK_DEFAULT_DIST_M = 40;
+    public static final int BUMP_FALLBACK_MIN_DIST_M = 20;
+    public static final int BUMP_FALLBACK_MAX_DIST_M = 150;
+    public static final int BUMP_FALLBACK_STEP_M = 10;
     public static final double BUMP_FALLBACK_START_DIST_M = 40.0;
     public static final int SECTION_AVG_RELEASE_MARGIN_KPH = 3;
     public static final int SECTION_AVG_ENGAGE_MARGIN_KPH = 1;
     public static final double SECTION_CALC_MIN_TIME_SEC = 5.0;
     public static final double SECTION_CALC_MIN_DIST_M = 50.0;
+    public static final int SAFETY_FACTOR_DEFAULT_PCT = 100;
+    public static final int SAFETY_FACTOR_MIN_PCT = 80;
+    public static final int SAFETY_FACTOR_MAX_PCT = 120;
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final Charset UTF16LE = Charset.forName("UTF-16LE");
     private static final Charset UTF16BE = Charset.forName("UTF-16BE");
@@ -84,6 +92,7 @@ public class CarrotBridgeMain {
     private static final int CARROT_BROADCAST_PORT = 7705;
     private static final int CARROT_TARGET_PORT = 7706;
     private static final int CARROT_ROUTE_TCP_PORT = 7709;
+    private static final int CARROT_WEB_HTTP_PORT = 7000;
     public static final int NAVI_ROUTE_MAX_POINTS = 4096;
     public static final String RAM_TMP_DIR = "/dev/hkg_tmp";
     public static final String DUMP_DIR_PATH = RAM_TMP_DIR + "/hkg_tbt_dump";
@@ -306,6 +315,7 @@ public class CarrotBridgeMain {
 
         public boolean uiSectionReleased = false;
         public boolean uiSectionAvgEstimated = false;
+        public int uiSectionEffectiveLimit = 0;
 
         public int nTBTDist = 0;
         public int nTBTTurnType = -1;
@@ -2317,7 +2327,7 @@ public class CarrotBridgeMain {
             st.bumpHadLiveDist = true;
         } else {
             if (!st.bumpActive) {
-                st.bumpEstDistM = BUMP_FALLBACK_START_DIST_M;
+                st.bumpEstDistM = bumpFallbackStartDistM;
                 st.lastBumpLiveDistM = 0;
             } else {
                 st.lastBumpLiveDistM = 0;
@@ -2481,8 +2491,9 @@ public class CarrotBridgeMain {
                     hasKnownSecDist = false;
                 }
                 int effectiveAvgSpd = resolveSectionAvgSpeedLocked(st, avgSpd, !isStartApproach, nowMs);
+                int effectiveSecLimit = computeEffectiveSectionLimit(secLimit, commaSafetyFactorPct);
                 boolean releaseSectionCap = updateSectionAvgReleaseLocked(
-                        st, isStartApproach, hasKnownSecDist, secLimit, effectiveAvgSpd);
+                        st, isStartApproach, hasKnownSecDist, effectiveSecLimit, effectiveAvgSpd);
 
                 pkt.nSdiType = releaseSectionCap ? 3 : 4;
                 pkt.nSdiSpeedLimit = secLimit;
@@ -2494,6 +2505,7 @@ public class CarrotBridgeMain {
                 pkt.nSdiBlockAverageSpeed = effectiveAvgSpd;
                 pkt.uiSectionReleased = releaseSectionCap;
                 pkt.uiSectionAvgEstimated = st.sectionAvgIsEstimated;
+                pkt.uiSectionEffectiveLimit = effectiveSecLimit;
             } else if (st.redlineSpeed > 0) {
                 // Item 1 / 3: Signal + speed camera (or rear signal+speed camera if PLATE_RECOGN)
                 pkt.nSdiType = isRearCamera ? 76 : 0;
@@ -3371,6 +3383,11 @@ public class CarrotBridgeMain {
     private static volatile double carrotVEgoKph = 0.0;
     private static volatile boolean commaTxEnabled = true;
     private static volatile boolean sectionAvgControlEnabled = false;
+    private static volatile int bumpFallbackStartDistM = BUMP_FALLBACK_DEFAULT_DIST_M;
+    private static volatile int commaSafetyFactorPct = SAFETY_FACTOR_DEFAULT_PCT;
+    private static volatile boolean commaSafetyFactorSynced = false;
+    private static volatile long commaSafetyFactorSyncMs = 0L;
+    private static volatile String commaSafetyFactorSourceIp = "";
     private static volatile CarrotPacket latestSentPacket = null;
     private static volatile String latestTargetsStr = "[]";
     private static volatile Set<String> latestArpPeers = Collections.emptySet();
@@ -3486,6 +3503,143 @@ public class CarrotBridgeMain {
         return false;
     }
 
+    public static int clampBumpFallbackStartDistM(int distM) {
+        if (distM < BUMP_FALLBACK_MIN_DIST_M) return BUMP_FALLBACK_MIN_DIST_M;
+        if (distM > BUMP_FALLBACK_MAX_DIST_M) return BUMP_FALLBACK_MAX_DIST_M;
+        return distM;
+    }
+
+    public static void setBumpFallbackStartDistM(int distM) {
+        bumpFallbackStartDistM = clampBumpFallbackStartDistM(distM);
+    }
+
+    public static int getBumpFallbackStartDistM() {
+        return bumpFallbackStartDistM;
+    }
+
+    public static int loadBumpFallbackDistConfig(String installDir) {
+        try {
+            File conf = new File(installDir, "config/bump_fallback_dist.conf");
+            if (conf.isFile()) {
+                BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(conf), UTF8));
+                try {
+                    String s = br.readLine();
+                    if (s != null) {
+                        int val = Integer.parseInt(s.trim());
+                        return clampBumpFallbackStartDistM(val);
+                    }
+                } finally {
+                    br.close();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return BUMP_FALLBACK_DEFAULT_DIST_M;
+    }
+
+    public static void saveBumpFallbackDistConfig(String installDir, int distM) {
+        int clamped = clampBumpFallbackStartDistM(distM);
+        File conf = new File(installDir, "config/bump_fallback_dist.conf");
+        try {
+            writeBytesAtomic(conf, (clamped + "\n").getBytes(UTF8));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static final Pattern SAFETY_FACTOR_JSON_PATTERN = Pattern.compile(
+            "\"AutoNaviSpeedSafetyFactor\"\\s*:\\s*\"?(-?\\d+(?:\\.\\d+)?)\"?");
+
+    public static void setCommaSafetyFactorPct(int pct, boolean synced) {
+        if (pct <= 0) {
+            commaSafetyFactorPct = SAFETY_FACTOR_DEFAULT_PCT;
+        } else {
+            commaSafetyFactorPct = Math.max(SAFETY_FACTOR_MIN_PCT, Math.min(SAFETY_FACTOR_MAX_PCT, pct));
+        }
+        commaSafetyFactorSynced = synced;
+    }
+
+    public static int getCommaSafetyFactorPct() {
+        return commaSafetyFactorPct;
+    }
+
+    public static boolean isCommaSafetyFactorSynced() {
+        return commaSafetyFactorSynced;
+    }
+
+    public static int computeEffectiveSectionLimit(int rawSecLimit, int safetyFactorPct) {
+        if (rawSecLimit <= 0) return 0;
+        int pct = safetyFactorPct <= 0
+                ? SAFETY_FACTOR_DEFAULT_PCT
+                : Math.max(SAFETY_FACTOR_MIN_PCT, Math.min(SAFETY_FACTOR_MAX_PCT, safetyFactorPct));
+        return (int) Math.round(rawSecLimit * (pct / 100.0));
+    }
+
+    public static int parseAutoNaviSpeedSafetyFactorPct(String json) {
+        if (json == null || json.isEmpty()) return -1;
+        if (json.contains("\"ok\": false") || json.contains("\"ok\":false")) return -1;
+        Matcher m = SAFETY_FACTOR_JSON_PATTERN.matcher(json);
+        if (!m.find()) return -1;
+        try {
+            double raw = Double.parseDouble(m.group(1));
+            int rounded = (int) Math.round(raw);
+            if (rounded < 50 || rounded > 150) return -1;
+            return Math.max(SAFETY_FACTOR_MIN_PCT, Math.min(SAFETY_FACTOR_MAX_PCT, rounded));
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+    }
+
+    private static String fetchHttpBodyOnLan(String ip, int port, String path,
+                                             int connectTimeoutMs, int readTimeoutMs) {
+        if (ip == null || ip.isEmpty() || path == null || path.isEmpty()) return "";
+        Socket sock = null;
+        try {
+            sock = new Socket();
+            sock.connect(new InetSocketAddress(ip, port), connectTimeoutMs);
+            sock.setSoTimeout(readTimeoutMs);
+            OutputStream out = sock.getOutputStream();
+            String req = "GET " + path + " HTTP/1.1\r\n"
+                    + "Host: " + ip + ":" + port + "\r\n"
+                    + "Connection: close\r\n"
+                    + "Accept: application/json\r\n\r\n";
+            out.write(req.getBytes(UTF8));
+            out.flush();
+
+            InputStream in = sock.getInputStream();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(512);
+            byte[] buf = new byte[1024];
+            int n;
+            int total = 0;
+            while ((n = in.read(buf)) != -1) {
+                int take = Math.min(n, 16384 - total);
+                if (take > 0) {
+                    baos.write(buf, 0, take);
+                    total += take;
+                }
+                if (total >= 16384) break;
+            }
+            String raw = new String(baos.toByteArray(), UTF8);
+            int headerEnd = raw.indexOf("\r\n\r\n");
+            int sepLen = 4;
+            if (headerEnd < 0) {
+                headerEnd = raw.indexOf("\n\n");
+                sepLen = 2;
+            }
+            if (headerEnd < 0) return "";
+            String header = raw.substring(0, headerEnd);
+            if (!header.startsWith("HTTP/1.1 200") && !header.startsWith("HTTP/1.0 200")) {
+                return "";
+            }
+            return raw.substring(headerEnd + sepLen).trim();
+        } catch (Throwable ignored) {
+            return "";
+        } finally {
+            if (sock != null) {
+                try { sock.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
     public static boolean isWarmWakeNaviOnLine(String line) {
         if (line == null || line.isEmpty()) return false;
         return line.contains("ACC Status Changed : 0 -> 1")
@@ -3553,6 +3707,7 @@ public class CarrotBridgeMain {
         System.out.println("[CarrotBridge] Starting daemon v" + BRIDGE_VERSION + " (installDir=" + installDir + ")");
         commaTxEnabled = loadCommaTxEnabledConfig(installDir);
         sectionAvgControlEnabled = loadSectionAvgControlConfig(installDir);
+        bumpFallbackStartDistM = loadBumpFallbackDistConfig(installDir);
         enableMnsoftClusterLogging();
         StatusDashboardOverlay.init(installDir, navState);
 
@@ -3749,6 +3904,51 @@ public class CarrotBridgeMain {
             panelCheckThread.setDaemon(true);
             panelCheckThread.start();
         }
+
+        // 3d. Comma Web (port 7000) AutoNaviSpeedSafetyFactor background sync for section average release
+        Thread commaParamsThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long lastAttemptMs = 0L;
+                String lastAttemptIp = "";
+                while (true) {
+                    try {
+                        long now = System.currentTimeMillis();
+                        String ip = discoveredCarrotIp;
+                        long seenMs = discoveredCarrotTimeMs;
+                        if (commaTxEnabled && ip != null && !ip.isEmpty() && (now - seenMs) < 30000L) {
+                            boolean ipChanged = !ip.equals(lastAttemptIp);
+                            long minInterval = commaSafetyFactorSynced ? 30000L : 15000L;
+                            if (ipChanged || (now - lastAttemptMs) >= minInterval) {
+                                lastAttemptIp = ip;
+                                lastAttemptMs = now;
+                                String body = fetchHttpBodyOnLan(
+                                        ip,
+                                        CARROT_WEB_HTTP_PORT,
+                                        "/api/params_bulk?names=AutoNaviSpeedSafetyFactor",
+                                        1500,
+                                        2000);
+                                int parsedPct = parseAutoNaviSpeedSafetyFactorPct(body);
+                                if (parsedPct > 0) {
+                                    commaSafetyFactorPct = parsedPct;
+                                    commaSafetyFactorSynced = true;
+                                    commaSafetyFactorSyncMs = now;
+                                    commaSafetyFactorSourceIp = ip;
+                                } else if (!ip.equals(commaSafetyFactorSourceIp)) {
+                                    commaSafetyFactorPct = SAFETY_FACTOR_DEFAULT_PCT;
+                                    commaSafetyFactorSynced = false;
+                                }
+                            }
+                        }
+                        Thread.sleep(2000L);
+                    } catch (Throwable ignored) {
+                        try { Thread.sleep(5000L); } catch (InterruptedException ignored2) {}
+                    }
+                }
+            }
+        }, "CommaParamsPoller");
+        commaParamsThread.setDaemon(true);
+        commaParamsThread.start();
 
         // 4. Main Loop: Send UDP 7706 packets at 5Hz (every 200ms)
         DatagramSocket txSock = new DatagramSocket();
@@ -4240,6 +4440,9 @@ public class CarrotBridgeMain {
         sb.append("  \"gpsSatInView\": ").append(satInView).append(",\n");
         sb.append("  \"commaTxEnabled\": ").append(panel.txOn).append(",\n");
         sb.append("  \"sectionAvgControlEnabled\": ").append(sectionAvgControlEnabled).append(",\n");
+        sb.append("  \"bumpFallbackStartDistM\": ").append(bumpFallbackStartDistM).append(",\n");
+        sb.append("  \"commaSafetyFactorPct\": ").append(commaSafetyFactorPct).append(",\n");
+        sb.append("  \"commaSafetyFactorSynced\": ").append(commaSafetyFactorSynced).append(",\n");
         sb.append("  \"commaAlive\": ").append(panel.commaAlive).append(",\n");
         sb.append("  \"commaTone\": ").append(panel.commaTone).append(",\n");
         sb.append("  \"commaValue\": \"").append(escapeJson(panel.commaValue)).append("\",\n");
@@ -6192,33 +6395,43 @@ public class CarrotBridgeMain {
 
         // =====================================================================================
         // FULL-SCREEN DASHBOARD  (Gen5W 10.25" panel: 1920x720 px @ 240 dpi = 1280x480 dp)
-        // Layout mirrors the HTML design canvas "CarrotNavi 대시보드 시안" 1:1 in dp / sp.
+        // Concept E: Warm Charcoal Bento Tiles + Genesis Copper-Gold Accent + Road-Sign Symbols
         // =====================================================================================
 
-        private static final int C_BG = 0xFF0B1120;
-        private static final int C_CARD = 0xFF111A2C;
-        private static final int C_INSET = 0xFF0D1526;
-        private static final int C_CHIP = 0xFF121B2E;
-        private static final int C_BTN = 0xFF172036;
-        private static final int C_BORDER = 0xFF22304A;
-        private static final int C_BORDER_STRONG = 0xFF2A3A57;
-        private static final int C_DIVIDER = 0xFF1C2840;
-        private static final int C_TRACK = 0xFF1F2A40;
-        private static final int C_TEXT = 0xFFE6EDF7;
-        private static final int C_TEXT_2 = 0xFFCBD5E1;
-        private static final int C_MUTED = 0xFF94A3B8;
-        private static final int C_FAINT = 0xFF64748B;
-        private static final int C_ACCENT = 0xFFF97316;
-        private static final int C_ON_ACCENT = 0xFF1A0E05;
-        private static final int C_INFO = 0xFF38BDF8;
-        private static final int C_INFO_TEXT = 0xFF7DD3FC;
-        private static final int C_OK = 0xFF34D399;
-        private static final int C_WARN = 0xFFFBBF24;
-        private static final int C_PAUSE_BG = 0xFF292012;
-        private static final int C_SIGN_RED = 0xFFDC2626;
-        private static final int C_OFF = 0xFF334155;
-        private static final int C_WHITE = 0xFFFFFFFF;
+        private static final int C_BG = 0xFF141517;
+        private static final int C_CARD = 0xFF1C1E22;
+        private static final int C_INSET = 0xFF232529;
+        private static final int C_CHIP = 0xFF202226;
+        private static final int C_BTN = 0xFF26292F;
+        private static final int C_BORDER = 0xFF2A2D33;
+        private static final int C_BORDER_STRONG = 0xFF35383E;
+        private static final int C_DIVIDER = 0xFF2A2D33;
+        private static final int C_TRACK = 0xFF2A2D33;
+        private static final int C_TEXT = 0xFFF2EFE9;
+        private static final int C_TEXT_2 = 0xFFC9C4BA;
+        private static final int C_MUTED = 0xFF9B968D;
+        private static final int C_FAINT = 0xFF75716A;
+        private static final int C_ACCENT = 0xFFE29E4F;
+        private static final int C_ON_ACCENT = 0xFF141517;
+        private static final int C_INFO = 0xFF62B5F6;
+        private static final int C_INFO_TEXT = 0xFF8CC8FA;
+        private static final int C_OK = 0xFF7AD1A5;
+        private static final int C_WARN = 0xFFF59E0B;
+        private static final int C_PAUSE_BG = 0xFF2D2414;
+        private static final int C_SIGN_RED = 0xFFC93A3A;
+        private static final int C_SIGN_BLUE = 0xFF2B7DE9;
+        private static final int C_OFF = 0xFF35383E;
+        private static final int C_WHITE = 0xFFF6F4EF;
         private static final int C_VIOLET = 0xFFC4B5FD;
+        private static final int C_BUMP_BG = 0xFF242019;
+        private static final int C_BUMP_BORDER = 0xFF4A3A24;
+        private static final int C_BUMP_BTN = 0xFF332C21;
+        private static final int C_BUMP_ACTIVE_BG = 0xFF2B2314;
+        private static final int C_BUMP_YELLOW = 0xFFFACC15;
+        private static final int C_BUMP_YELLOW_DARK = 0xFFEAB308;
+        private static final int[] BUMP_PRESETS_M = new int[]{40, 60, 80, 100, 120};
+
+        private static final Map<String, Object> EVENT_SIGN_CACHE = new HashMap<String, Object>();
 
         private static final float MATCH = -1f;
         private static final float WRAP = -2f;
@@ -6227,40 +6440,41 @@ public class CarrotBridgeMain {
         private static final int G_LEFT_CV = 0x13;
         private static final int G_RIGHT_CV = 0x15;
 
-        /** Views of the dashboard that change on refresh (null while hidden). Dashboard v2: 상태 / 설정 tabs. */
+        /** Views of the dashboard that change on refresh (null while hidden). Concept E Bento UI. */
         private static final class Dash {
             Object root;
             // Top bar
-            Object versionPill, tabStatus, tabSettings;
-            Object commaChip, commaChipIcon, commaChipText;
-            Object gpsChip, gpsChipIcon, gpsChipText;
-            Object radioChip, radioChipIcon, radioChipText;
-            Object healthChip, healthDot, healthText;
+            Object versionPill, tabStatus, tabSettings, topDots, topDotComma, topDotGps, topDotRadio;
             Object countdownBtn, countdownIcon, countdownText;
-            Object statusBody, settingsBody;
-            // 상태 tab: route guidance
-            Object guideBadge, guideBlock, emptyBlock, turnIcon, turnDist, turnUnit, turnName, crossroad;
-            Object barFill, barRest, nextText, destText;
-            // 상태 tab: speed & enforcement
-            Object limitText, roadTypeText, speedText;
-            Object camBlock, camIcon, camTitle, camLimit, camDist, camBarFill, camBarRest;
-            Object secBlock, secTitle, secLimit, secRemain, secRemainUnit, secAvgLabel, secAvg;
-            Object noEnfBlock;
-            // 상태 tab: connection tiles
-            Object commaTileIcon, commaTileValue, commaTileSub;
-            Object gpsTileIcon, gpsTileValue, gpsTileSub, gpsMeterFill, gpsMeterRest;
-            Object radioTileIcon, radioTileValue, radioTileSub;
-            // 설정 tab
-            Object segAp, segWifi, segOff, modeDesc, txTrack, secAvgTrack, updateHint;
-            Object diagIp, diagComma, diagTargets, diagRoute, diagGpsStatus, diagGpsPos, diagRadio, diagBridge, diagCpu, diagRam;
             Object messageText;
+            Object statusBody, settingsBody;
+            // 타일 홈 tab: Hero speed & event spotlight
+            Object heroTile, roadSign, roadLabel, speedText, eventPill;
+            Object evZoneIdle, evZoneActive, evSignImg, evTitle, evBadge, evMainNum, evMainUnit, evExcess;
+            Object evBarFill, evBarRest, evSecSectionStats, evSecRemain, evSecRemainUnit, evSecAvgLabel, evSecAvg, evSecLimit;
+            Object evBarWrap, evDistRow, evSecStrip, evSecIcon, evSecText, evSecDist;
+            Object heroRouteText, heroCodeText;
+            // 타일 홈 tab: Direct-action Bento controls
+            Object txTile, txVal, txSub, secTile, secVal, secSub;
+            Object bumpTile, bumpTileBadge, bumpDistVal;
+            Object[] bumpPresetBtns = new Object[BUMP_PRESETS_M.length];
+            // 타일 홈 tab: Right summary tiles (auto-hidden on narrow split windows)
+            Object rightCol, gpsTileValue, gpsTileSub, gpsMeterFill, gpsMeterRest;
+            Object radioTileLabel, radioTileValue, radioTileSub;
+            // 무선 · 도구 tab
+            Object segAp, segWifi, segOff, modeDesc, updateHint;
+            Object diagIp, diagComma, diagTargets, diagRoute, diagGpsStatus, diagGpsPos, diagRadio, diagBridge, diagCpu, diagRam, diagBump;
             String tab = "status";
             int countdownStyleState = -1;
-            String turnIconKey = "";
-            String camIconKey = "";
-            // Cached "iconKey#tone" so drawables are only rebuilt when a state actually changes
-            String commaChipKey = "", gpsChipKey = "", radioChipKey = "", healthKey = "";
-            String commaTileKey = "", gpsTileKey = "", radioTileKey = "", gpsDiagKey = "";
+            int heroSignState = -1;
+            String heroEventKey = "";
+            String secStripKey = "";
+            String gpsToneKey = "";
+            int bumpHighlightState = -1;
+            int bumpPresetSelected = -1;
+            boolean splitCompactApplied = false;
+            boolean splitCompactInit = false;
+            String gpsDiagKey = "";
         }
 
         private static volatile Dash dash = null;
@@ -6408,9 +6622,9 @@ public class CarrotBridgeMain {
             if ("close".equals(key)) return "M6 6 L18 18 M18 6 L6 18";
             if ("pause".equals(key)) return "M8 5 L8 19 M16 5 L16 19";
             if ("play".equals(key)) return "M8 5 L19 12 L8 19 Z";
-            if ("camera".equals(key)) return "M5 7 L15 7 Q17 7 17 9 L17 15 Q17 17 15 17 L5 17 Q3 17 3 15 L3 9 Q3 7 5 7 Z M17 10 L21 8 L21 16 L17 14";
-            if ("section".equals(key)) return "M4 18 L20 18 M4 14 L4 22 M20 14 L20 22 M8 10 L12 4 L16 10";
-            if ("bump".equals(key)) return "M2 18 L7 18 Q12 8 17 18 L22 18";
+            if ("camera".equals(key)) return "M8 3 L16 3 Q17 3 17 4 L17 13 Q17 14 16 14 L8 14 Q7 14 7 13 L7 4 Q7 3 8 3 Z O12 8.5 2 M12 14 L12 20 M9 21 L15 21 M4 6 L2.5 5 M4 10 L2 10 M20 6 L21.5 5 M20 10 L22 10";
+            if ("section".equals(key)) return "O3 12 1.5 O21 12 1.5 M8 12 L8.2 12 M12 12 L16.5 12 M14 9 L17 12 L14 15";
+            if ("bump".equals(key)) return "M12 2 L22 20 L2 20 Z M6.5 16 L8.5 16 Q12 9 15.5 16 L17.5 16";
             if ("comma".equals(key)) return "M4 12 L20 4 L14 20 L11 13 Z";
             if ("satellite".equals(key)) return "M5 9 L9 5 L13 9 L9 13 Z M11 15 L15 11 L19 15 L15 19 Z M11 9 L13 11 M4 20 Q7.5 19 8 16";
             if ("chevron".equals(key)) return "M9 6 L15 12 L9 18";
@@ -6672,13 +6886,283 @@ public class CarrotBridgeMain {
 
         private static void styleSegment(U u, Object seg, boolean active) throws Exception {
             if (active) {
-                u.bg(seg, C_ACCENT, C_ACCENT, 0f, 9f);
+                u.bg(seg, C_ACCENT, C_ACCENT, 0f, 8f);
                 setTextColor(seg, C_ON_ACCENT);
             } else {
-                u.bg(seg, C_INSET, C_INSET, 0f, 9f);
-                setTextColor(seg, C_TEXT_2);
+                u.bg(seg, C_INSET, C_INSET, 0f, 8f);
+                setTextColor(seg, C_MUTED);
             }
-            setBold(seg, active);
+            setBold(seg, true);
+        }
+
+        // ---- Event classification & Korean road-sign Canvas/Bitmap renderer (API 19 safe) ----
+
+        static String resolveEventKind(CarrotPacket pkt) {
+            if (pkt == null) return "idle";
+            if (pkt.nSdiBlockType > 0 || pkt.uiSectionReleased || pkt.nSdiType == 3 || pkt.nSdiType == 4) {
+                return "section";
+            }
+            int t = pkt.nSdiType >= 0 ? pkt.nSdiType : pkt.nSdiPlusType;
+            if (t == 1 || t == 75) return "fixed";
+            if (t == 7 || t == 8) return "mobile";
+            if (t == 0 || t == 2 || t == 76) return "signal";
+            if (t == 22) return "bump";
+            if (t == 20) return "school";
+            if (t >= 0) return "fixed";
+            return "idle";
+        }
+
+        static boolean isEventActive(CarrotPacket pkt) {
+            return !"idle".equals(resolveEventKind(pkt));
+        }
+
+        static String describeEventPill(CarrotPacket pkt, String kind) {
+            if ("section".equals(kind)) {
+                return (pkt != null && pkt.uiSectionReleased) ? "구간단속 · 탄력 해제" : "구간단속 중";
+            }
+            if ("fixed".equals(kind)) {
+                return (pkt != null && pkt.nSdiType == 75) ? "고정식 후면 단속" : "고정식 단속";
+            }
+            if ("mobile".equals(kind)) return "이동식 단속";
+            if ("signal".equals(kind)) {
+                return (pkt != null && pkt.nSdiType == 76) ? "후면 신호·과속" : "신호 · 과속 단속";
+            }
+            if ("bump".equals(kind)) return "과속방지턱 주의";
+            if ("school".equals(kind)) return "어린이보호구역";
+            return "감시 중";
+        }
+
+        private static Object createSignImageView(Object ctx) throws Exception {
+            Class<?> ivCls = Class.forName("android.widget.ImageView");
+            Object iv = ivCls.getConstructor(Class.forName("android.content.Context")).newInstance(ctx);
+            Class<?> stCls = Class.forName("android.widget.ImageView$ScaleType");
+            ivCls.getMethod("setScaleType", stCls).invoke(iv, stCls.getField("FIT_CENTER").get(null));
+            return iv;
+        }
+
+        private static void setSignBitmap(Object iv, String kind, int sizePx) {
+            if (iv == null) return;
+            try {
+                String k = kind + "@" + sizePx;
+                Object bmp = EVENT_SIGN_CACHE.get(k);
+                if (bmp == null) {
+                    bmp = renderEventSignBitmap(kind, sizePx);
+                    if (bmp != null) EVENT_SIGN_CACHE.put(k, bmp);
+                }
+                if (bmp != null) {
+                    iv.getClass().getMethod("setImageBitmap", Class.forName("android.graphics.Bitmap")).invoke(iv, bmp);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        /** Renders crisp multi-color Korean road-sign & camera bitmaps via reflection (100% API 19 compatible). */
+        private static Object renderEventSignBitmap(String kind, int sz) throws Exception {
+            Class<?> bmpCls = Class.forName("android.graphics.Bitmap");
+            Class<?> cfgCls = Class.forName("android.graphics.Bitmap$Config");
+            Object bmp = bmpCls.getMethod("createBitmap", int.class, int.class, cfgCls)
+                    .invoke(null, Integer.valueOf(sz), Integer.valueOf(sz), cfgCls.getField("ARGB_8888").get(null));
+
+            Class<?> canvasCls = Class.forName("android.graphics.Canvas");
+            Object canvas = canvasCls.getConstructor(bmpCls).newInstance(bmp);
+            Class<?> paintCls = Class.forName("android.graphics.Paint");
+            Class<?> styleCls = Class.forName("android.graphics.Paint$Style");
+            Class<?> capCls = Class.forName("android.graphics.Paint$Cap");
+            Class<?> joinCls = Class.forName("android.graphics.Paint$Join");
+            Class<?> alignCls = Class.forName("android.graphics.Paint$Align");
+            Class<?> pathCls = Class.forName("android.graphics.Path");
+            Class<?> rectFCls = Class.forName("android.graphics.RectF");
+            Class<?> effCls = Class.forName("android.graphics.PathEffect");
+            Class<?> dashCls = Class.forName("android.graphics.DashPathEffect");
+            Class<?> tfCls = Class.forName("android.graphics.Typeface");
+
+            Object fill = styleCls.getField("FILL").get(null);
+            Object stroke = styleCls.getField("STROKE").get(null);
+            Object capRound = capCls.getField("ROUND").get(null);
+            Object joinRound = joinCls.getField("ROUND").get(null);
+
+            Object p = paintCls.getConstructor(int.class).newInstance(Integer.valueOf(1)); // ANTI_ALIAS_FLAG
+            Method mSetStyle = paintCls.getMethod("setStyle", styleCls);
+            Method mSetColor = paintCls.getMethod("setColor", int.class);
+            Method mSetSw = paintCls.getMethod("setStrokeWidth", float.class);
+            Method mSetCap = paintCls.getMethod("setStrokeCap", capCls);
+            Method mSetJoin = paintCls.getMethod("setStrokeJoin", joinCls);
+            Method mSetEff = paintCls.getMethod("setPathEffect", effCls);
+            Method mSetTextSize = paintCls.getMethod("setTextSize", float.class);
+            Method mSetAlign = paintCls.getMethod("setTextAlign", alignCls);
+            Method mSetTf = paintCls.getMethod("setTypeface", tfCls);
+
+            Method dRR = canvasCls.getMethod("drawRoundRect", rectFCls, float.class, float.class, paintCls);
+            Method dRect = canvasCls.getMethod("drawRect", float.class, float.class, float.class, float.class, paintCls);
+            Method dCirc = canvasCls.getMethod("drawCircle", float.class, float.class, float.class, paintCls);
+            Method dLine = canvasCls.getMethod("drawLine", float.class, float.class, float.class, float.class, paintCls);
+            Method dPath = canvasCls.getMethod("drawPath", pathCls, paintCls);
+            Method dText = canvasCls.getMethod("drawText", String.class, float.class, float.class, paintCls);
+            Constructor<?> rfCtor = rectFCls.getConstructor(float.class, float.class, float.class, float.class);
+            Method pMove = pathCls.getMethod("moveTo", float.class, float.class);
+            Method pLine = pathCls.getMethod("lineTo", float.class, float.class);
+            Method pQuad = pathCls.getMethod("quadTo", float.class, float.class, float.class, float.class);
+            Method pCubic = pathCls.getMethod("cubicTo", float.class, float.class, float.class, float.class, float.class, float.class);
+            Method pClose = pathCls.getMethod("close");
+
+            float s = sz / 100f;
+            mSetCap.invoke(p, capRound);
+            mSetJoin.invoke(p, joinRound);
+
+            if ("bump".equals(kind) || "school".equals(kind)) {
+                Object tri = pathCls.getConstructor().newInstance();
+                pMove.invoke(tri, 50f * s, 9f * s);
+                pLine.invoke(tri, 92f * s, 86f * s);
+                pLine.invoke(tri, 8f * s, 86f * s);
+                pClose.invoke(tri);
+                mSetStyle.invoke(p, fill); mSetColor.invoke(p, 0xFFF7C927); dPath.invoke(canvas, tri, p);
+                mSetStyle.invoke(p, stroke); mSetColor.invoke(p, 0xFFD12C2C); mSetSw.invoke(p, 8f * s); dPath.invoke(canvas, tri, p);
+                mSetStyle.invoke(p, fill);
+                if ("bump".equals(kind)) {
+                    mSetColor.invoke(p, 0xFF181818);
+                    dRR.invoke(canvas, rfCtor.newInstance(20f * s, 70f * s, 80f * s, 77.5f * s), 3.5f * s, 3.5f * s, p);
+                    Object arch = pathCls.getConstructor().newInstance();
+                    pMove.invoke(arch, 27f * s, 72f * s);
+                    pCubic.invoke(arch, 31f * s, 48f * s, 69f * s, 48f * s, 73f * s, 72f * s);
+                    pClose.invoke(arch);
+                    dPath.invoke(canvas, arch, p);
+                    mSetColor.invoke(p, 0xFFF7C927);
+                    float[][] stripes = {{40, 45, 39, 34, 57}, {52, 57, 51, 46, 55}, {63, 67, 63, 59, 59}};
+                    for (float[] st : stripes) {
+                        Object sp = pathCls.getConstructor().newInstance();
+                        pMove.invoke(sp, st[0] * s, st[4] * s);
+                        pLine.invoke(sp, st[1] * s, st[4] * s);
+                        pLine.invoke(sp, st[2] * s, 70f * s);
+                        pLine.invoke(sp, st[3] * s, 70f * s);
+                        pClose.invoke(sp);
+                        dPath.invoke(canvas, sp, p);
+                    }
+                } else {
+                    mSetColor.invoke(p, 0xFF181818);
+                    mSetTf.invoke(p, tfCls.getField("DEFAULT_BOLD").get(null));
+                    mSetAlign.invoke(p, alignCls.getField("CENTER").get(null));
+                    mSetTextSize.invoke(p, 32f * s);
+                    dText.invoke(canvas, "30", 50f * s, 74f * s, p);
+                }
+            } else if ("fixed".equals(kind)) {
+                Object box = rfCtor.newInstance(8f * s, 8f * s, 92f * s, 92f * s);
+                mSetStyle.invoke(p, fill); mSetColor.invoke(p, 0xFF1E1A16); dRR.invoke(canvas, box, 20f * s, 20f * s, p);
+                mSetStyle.invoke(p, stroke); mSetColor.invoke(p, 0xFFEF4444); mSetSw.invoke(p, 5f * s); dRR.invoke(canvas, box, 20f * s, 20f * s, p);
+                mSetStyle.invoke(p, fill);
+                mSetColor.invoke(p, 0xFF64748B); dRR.invoke(canvas, rfCtor.newInstance(46f * s, 64f * s, 54f * s, 79f * s), 2f * s, 2f * s, p);
+                mSetColor.invoke(p, 0xFF475569); dRR.invoke(canvas, rfCtor.newInstance(33f * s, 76f * s, 67f * s, 81.5f * s), 2.75f * s, 2.75f * s, p);
+                Object top = pathCls.getConstructor().newInstance();
+                pMove.invoke(top, 36f * s, 31f * s); pLine.invoke(top, 39f * s, 22f * s);
+                pLine.invoke(top, 61f * s, 22f * s); pLine.invoke(top, 64f * s, 31f * s); pClose.invoke(top);
+                mSetColor.invoke(p, 0xFFE2E8F0); dPath.invoke(canvas, top, p);
+                mSetColor.invoke(p, 0xFFEF4444); dRR.invoke(canvas, rfCtor.newInstance(43f * s, 25f * s, 57f * s, 29f * s), 1.5f * s, 1.5f * s, p);
+                mSetColor.invoke(p, 0xFFF8FAFC); dRR.invoke(canvas, rfCtor.newInstance(23f * s, 31f * s, 77f * s, 66f * s), 8f * s, 8f * s, p);
+                mSetColor.invoke(p, 0xFFCBD5E1); dRR.invoke(canvas, rfCtor.newInstance(23f * s, 49f * s, 77f * s, 66f * s), 6f * s, 6f * s, p);
+                mSetColor.invoke(p, 0xFFEF4444); dCirc.invoke(canvas, 67.5f * s, 39f * s, 3f * s, p);
+                mSetColor.invoke(p, 0xFF0F172A); dCirc.invoke(canvas, 50f * s, 48.5f * s, 12.5f * s, p);
+                mSetStyle.invoke(p, stroke); mSetColor.invoke(p, 0xFF334155); mSetSw.invoke(p, 2.5f * s); dCirc.invoke(canvas, 50f * s, 48.5f * s, 12.5f * s, p);
+                mSetStyle.invoke(p, fill);
+                mSetColor.invoke(p, 0xFF3B82F6); dCirc.invoke(canvas, 50f * s, 48.5f * s, 7.5f * s, p);
+                mSetColor.invoke(p, 0xFF0F172A); dCirc.invoke(canvas, 50f * s, 48.5f * s, 3.4f * s, p);
+                mSetColor.invoke(p, 0xEBFFFFFF); dCirc.invoke(canvas, 47f * s, 45.5f * s, 2.3f * s, p);
+            } else if ("mobile".equals(kind)) {
+                Object box = rfCtor.newInstance(8f * s, 8f * s, 92f * s, 92f * s);
+                mSetStyle.invoke(p, fill); mSetColor.invoke(p, 0xFF201A13); dRR.invoke(canvas, box, 20f * s, 20f * s, p);
+                Object dashEff = dashCls.getConstructor(float[].class, float.class).newInstance(new float[]{12f * s, 6f * s}, 0f);
+                mSetEff.invoke(p, dashEff);
+                mSetStyle.invoke(p, stroke); mSetColor.invoke(p, 0xFFF97316); mSetSw.invoke(p, 5f * s); dRR.invoke(canvas, box, 20f * s, 20f * s, p);
+                mSetEff.invoke(p, new Object[]{null});
+                mSetColor.invoke(p, 0xFF94A3B8); mSetSw.invoke(p, 5.5f * s);
+                dLine.invoke(canvas, 47f * s, 54f * s, 27f * s, 82f * s, p);
+                dLine.invoke(canvas, 53f * s, 54f * s, 73f * s, 82f * s, p);
+                mSetColor.invoke(p, 0xFF64748B); dLine.invoke(canvas, 50f * s, 54f * s, 50f * s, 83f * s, p);
+                mSetStyle.invoke(p, fill);
+                mSetColor.invoke(p, 0xFF475569); dRR.invoke(canvas, rfCtor.newInstance(42f * s, 49f * s, 58f * s, 57f * s), 2f * s, 2f * s, p);
+                Object camBox = rfCtor.newInstance(26f * s, 24f * s, 74f * s, 52f * s);
+                mSetColor.invoke(p, 0xFFFFF7ED); dRR.invoke(canvas, camBox, 7f * s, 7f * s, p);
+                mSetStyle.invoke(p, stroke); mSetColor.invoke(p, 0xFFF97316); mSetSw.invoke(p, 2.5f * s); dRR.invoke(canvas, camBox, 7f * s, 7f * s, p);
+                mSetStyle.invoke(p, fill);
+                mSetColor.invoke(p, 0xFFFB923C); dRR.invoke(canvas, rfCtor.newInstance(59f * s, 30f * s, 68f * s, 35f * s), 1.5f * s, 1.5f * s, p);
+                mSetColor.invoke(p, 0xFF0F172A); dCirc.invoke(canvas, 46f * s, 38f * s, 9.5f * s, p);
+                mSetColor.invoke(p, 0xFFF97316); dCirc.invoke(canvas, 46f * s, 38f * s, 5f * s, p);
+                mSetColor.invoke(p, 0xEBFFFFFF); dCirc.invoke(canvas, 43.5f * s, 35.5f * s, 2f * s, p);
+            } else if ("signal".equals(kind)) {
+                Object box = rfCtor.newInstance(8f * s, 8f * s, 92f * s, 92f * s);
+                mSetStyle.invoke(p, fill); mSetColor.invoke(p, 0xFF1F1818); dRR.invoke(canvas, box, 20f * s, 20f * s, p);
+                mSetStyle.invoke(p, stroke); mSetColor.invoke(p, 0xFFF59E0B); mSetSw.invoke(p, 5f * s); dRR.invoke(canvas, box, 20f * s, 20f * s, p);
+                Object sigBox = rfCtor.newInstance(17f * s, 19f * s, 41f * s, 81f * s);
+                mSetStyle.invoke(p, fill); mSetColor.invoke(p, 0xFF111827); dRR.invoke(canvas, sigBox, 7f * s, 7f * s, p);
+                mSetStyle.invoke(p, stroke); mSetColor.invoke(p, 0xFF64748B); mSetSw.invoke(p, 2.5f * s); dRR.invoke(canvas, sigBox, 7f * s, 7f * s, p);
+                mSetStyle.invoke(p, fill);
+                int[] bulbCol = {0xFFEF4444, 0xFFFACC15, 0xFF22C55E};
+                int[] glintCol = {0xFFFCA5A5, 0xFFFEF08A, 0xFF86EFAC};
+                float[] by = {32f, 50f, 68f};
+                for (int i = 0; i < 3; i++) {
+                    mSetColor.invoke(p, bulbCol[i]); dCirc.invoke(canvas, 29f * s, by[i] * s, 6.6f * s, p);
+                    mSetColor.invoke(p, glintCol[i]); dCirc.invoke(canvas, 27f * s, (by[i] - 2f) * s, 1.9f * s, p);
+                }
+                mSetColor.invoke(p, 0xFF64748B); dRect.invoke(canvas, 41f * s, 47f * s, 49f * s, 53f * s, p);
+                Object top = pathCls.getConstructor().newInstance();
+                pMove.invoke(top, 55f * s, 34f * s); pLine.invoke(top, 58f * s, 26f * s);
+                pLine.invoke(top, 73f * s, 26f * s); pLine.invoke(top, 76f * s, 34f * s); pClose.invoke(top);
+                mSetColor.invoke(p, 0xFFE2E8F0); dPath.invoke(canvas, top, p);
+                mSetColor.invoke(p, 0xFFEF4444); dRR.invoke(canvas, rfCtor.newInstance(60f * s, 28.5f * s, 71f * s, 32f * s), 1.2f * s, 1.2f * s, p);
+                mSetColor.invoke(p, 0xFFF8FAFC); dRR.invoke(canvas, rfCtor.newInstance(48f * s, 34f * s, 83f * s, 66f * s), 7f * s, 7f * s, p);
+                mSetColor.invoke(p, 0xFFCBD5E1); dRR.invoke(canvas, rfCtor.newInstance(48f * s, 50f * s, 83f * s, 66f * s), 5.5f * s, 5.5f * s, p);
+                mSetColor.invoke(p, 0xFF0F172A); dCirc.invoke(canvas, 65.5f * s, 49.5f * s, 9.5f * s, p);
+                mSetColor.invoke(p, 0xFF3B82F6); dCirc.invoke(canvas, 65.5f * s, 49.5f * s, 5.3f * s, p);
+                mSetColor.invoke(p, 0xEBFFFFFF); dCirc.invoke(canvas, 63.3f * s, 47.3f * s, 1.7f * s, p);
+            } else if ("section".equals(kind)) {
+                Object box = rfCtor.newInstance(6f * s, 12f * s, 94f * s, 88f * s);
+                mSetStyle.invoke(p, fill); mSetColor.invoke(p, 0xFF10241E); dRR.invoke(canvas, box, 18f * s, 18f * s, p);
+                mSetStyle.invoke(p, stroke); mSetColor.invoke(p, 0xFF34D399); mSetSw.invoke(p, 4.5f * s); dRR.invoke(canvas, box, 18f * s, 18f * s, p);
+                mSetStyle.invoke(p, fill);
+                mSetColor.invoke(p, 0xFF1E3A32); dRR.invoke(canvas, rfCtor.newInstance(14f * s, 64f * s, 86f * s, 72f * s), 4f * s, 4f * s, p);
+                mSetStyle.invoke(p, stroke); mSetColor.invoke(p, 0xCC34D399); mSetSw.invoke(p, 2.2f * s);
+                Object laneDash = dashCls.getConstructor(float[].class, float.class).newInstance(new float[]{6f * s, 6f * s}, 0f);
+                mSetEff.invoke(p, laneDash); dLine.invoke(canvas, 22f * s, 68f * s, 78f * s, 68f * s, p);
+                mSetEff.invoke(p, new Object[]{null});
+                mSetStyle.invoke(p, fill);
+                mSetColor.invoke(p, 0xFF94A3B8);
+                dRR.invoke(canvas, rfCtor.newInstance(22f * s, 34f * s, 27f * s, 66f * s), 2f * s, 2f * s, p);
+                dRR.invoke(canvas, rfCtor.newInstance(73f * s, 34f * s, 78f * s, 66f * s), 2f * s, 2f * s, p);
+                mSetColor.invoke(p, 0xFFF1F5F9);
+                dRR.invoke(canvas, rfCtor.newInstance(16f * s, 25f * s, 38f * s, 39f * s), 3.5f * s, 3.5f * s, p);
+                dRR.invoke(canvas, rfCtor.newInstance(62f * s, 25f * s, 84f * s, 39f * s), 3.5f * s, 3.5f * s, p);
+                mSetColor.invoke(p, 0xFF0F172A);
+                dCirc.invoke(canvas, 29f * s, 32f * s, 4f * s, p); dCirc.invoke(canvas, 71f * s, 32f * s, 4f * s, p);
+                mSetColor.invoke(p, 0xFF34D399);
+                dCirc.invoke(canvas, 29f * s, 32f * s, 2f * s, p); dCirc.invoke(canvas, 71f * s, 32f * s, 2f * s, p);
+                mSetStyle.invoke(p, stroke); mSetSw.invoke(p, 3.5f * s);
+                dLine.invoke(canvas, 39f * s, 49f * s, 61f * s, 49f * s, p);
+                Object al = pathCls.getConstructor().newInstance();
+                pMove.invoke(al, 43f * s, 44f * s); pLine.invoke(al, 37f * s, 49f * s); pLine.invoke(al, 43f * s, 54f * s);
+                dPath.invoke(canvas, al, p);
+                Object ar = pathCls.getConstructor().newInstance();
+                pMove.invoke(ar, 57f * s, 44f * s); pLine.invoke(ar, 63f * s, 49f * s); pLine.invoke(ar, 57f * s, 54f * s);
+                dPath.invoke(canvas, ar, p);
+                mSetStyle.invoke(p, fill); mSetColor.invoke(p, 0xFFA7F3D0);
+                mSetTf.invoke(p, tfCls.getField("DEFAULT_BOLD").get(null));
+                mSetAlign.invoke(p, alignCls.getField("CENTER").get(null));
+                mSetTextSize.invoke(p, 12.5f * s);
+                dText.invoke(canvas, "AVG", 50f * s, 33f * s, p);
+            } else {
+                // "idle" calm blue shield check
+                Object sh = pathCls.getConstructor().newInstance();
+                pMove.invoke(sh, 50f * s, 10f * s);
+                pLine.invoke(sh, 84f * s, 23f * s);
+                pLine.invoke(sh, 84f * s, 50f * s);
+                pCubic.invoke(sh, 84f * s, 71f * s, 69f * s, 85f * s, 50f * s, 92f * s);
+                pCubic.invoke(sh, 31f * s, 85f * s, 16f * s, 71f * s, 16f * s, 50f * s);
+                pLine.invoke(sh, 16f * s, 23f * s);
+                pClose.invoke(sh);
+                mSetStyle.invoke(p, fill); mSetColor.invoke(p, 0xFF162338); dPath.invoke(canvas, sh, p);
+                mSetStyle.invoke(p, stroke); mSetColor.invoke(p, 0xFF3B82F6); mSetSw.invoke(p, 5f * s); dPath.invoke(canvas, sh, p);
+                Object ck = pathCls.getConstructor().newInstance();
+                pMove.invoke(ck, 35f * s, 51f * s); pLine.invoke(ck, 46f * s, 62f * s); pLine.invoke(ck, 67f * s, 39f * s);
+                mSetColor.invoke(p, 0xFF60A5FA); mSetSw.invoke(p, 7.5f * s); dPath.invoke(canvas, ck, p);
+            }
+            return bmp;
         }
 
         /** Top-bar status chip: tone-colored icon + short value (콤마 IP / GPS 위성 수 / 핫스팟·WiFi). */
@@ -6731,9 +7215,9 @@ public class CarrotBridgeMain {
         /** 설정 tab diagnostics row (label left, value right) with a hairline divider below. */
         private static Object makeDiagRow(U u, Object parent, String label) throws Exception {
             Object row = u.ll(0, G_CV);
-            u.pad(row, 0f, 6f, 0f, 6f);
-            u.add(row, u.text(label, 14f, C_MUTED, false), WRAP, WRAP);
-            Object value = u.singleLine(u.gravity(u.text("-", 14f, C_TEXT, false), G_RIGHT_CV));
+            u.pad(row, 0f, 4.5f, 0f, 4.5f);
+            u.add(row, u.text(label, 13.5f, C_MUTED, false), WRAP, WRAP);
+            Object value = u.singleLine(u.gravity(u.text("-", 13.5f, C_TEXT, false), G_RIGHT_CV));
             u.add(row, value, 0f, WRAP, 1f, 12f, 0f, 0f, 0f);
             u.add(parent, row, MATCH, WRAP);
             Object line = u.view();
@@ -6798,386 +7282,433 @@ public class CarrotBridgeMain {
 
             Object root = u.ll(1, 0);
             setBgColor.invoke(root, C_BG);
+            u.pad(root, 18f, 14f, 18f, 16f);
             disableViewEffects(root, true);
             d.root = root;
 
-            // ================= Top bar (56dp) =================
+            // ================= Slim Top Bar (34dp) =================
             Object top = u.ll(0, G_CV);
-            u.pad(top, 20f, 0f, 16f, 0f);
-            u.add(root, top, MATCH, 56f);
+            u.add(root, top, MATCH, 34f, 0f, 0f, 0f, 0f, 12f);
 
-            Object logo = u.ll(0, G_CENTER);
-            u.bg(logo, C_ACCENT, C_ACCENT, 0f, 9f);
-            u.add(logo, u.icon("nav", C_ON_ACCENT, 2.4f), 18f, 18f);
-            u.add(top, logo, 32f, 32f);
-            u.add(top, u.text("CarrotNavi Bridge", 18f, C_TEXT, true), WRAP, WRAP, 0f, 12f, 0f, 0f, 0f);
+            Object dotLogo = u.view();
+            u.bg(dotLogo, C_ACCENT, C_ACCENT, 0f, 3f);
+            u.add(top, dotLogo, 10f, 10f);
+            u.add(top, u.text("CarrotNavi", 15f, C_TEXT, true), WRAP, WRAP, 0f, 9f, 0f, 0f, 0f);
             d.versionPill = u.text("v" + BRIDGE_VERSION, 12f, C_MUTED, false);
-            u.bg(d.versionPill, C_BG, C_BORDER_STRONG, 1f, 11f);
-            u.pad(d.versionPill, 9f, 3f, 9f, 3f);
-            u.add(top, d.versionPill, WRAP, WRAP, 0f, 12f, 0f, 0f, 0f);
+            u.add(top, d.versionPill, WRAP, WRAP, 0f, 8f, 0f, 0f, 0f);
 
             Object tabs = u.ll(0, G_CV);
-            u.bg(tabs, C_INSET, C_BORDER, 1f, 12f);
-            u.pad(tabs, 4f, 4f, 4f, 4f);
-            d.tabStatus = makeSegment(u, tabs, "상태", 36f, 15f, true, new Runnable() {
+            u.add(top, tabs, 180f, 30f, 0f, 14f, 0f, 0f, 0f);
+            d.tabStatus = makeSegment(u, tabs, "타일 홈", 30f, 12.5f, true, new Runnable() {
                 @Override
                 public void run() {
                     selectTabFromUi("status");
                 }
             });
-            d.tabSettings = makeSegment(u, tabs, "설정", 36f, 15f, false, new Runnable() {
+            d.tabSettings = makeSegment(u, tabs, "무선 · 도구", 30f, 12.5f, false, new Runnable() {
                 @Override
                 public void run() {
                     selectTabFromUi("settings");
                 }
             });
-            u.add(top, tabs, 196f, WRAP, 0f, 28f, 0f, 0f, 0f);
 
-            u.add(top, u.view(), 0f, 1f, 1f, 0f, 0f, 0f, 0f); // spacer
+            // Compact dot status strip (shown automatically on 무선 · 도구 tab or narrow split mode)
+            d.topDots = u.ll(0, G_CV);
+            d.topDotComma = u.text("● .---", 12f, C_MUTED, true);
+            u.add(d.topDots, d.topDotComma, WRAP, WRAP, 0f, 12f, 0f, 0f, 0f);
+            d.topDotGps = u.text("● GPS -", 12f, C_MUTED, true);
+            u.add(d.topDots, d.topDotGps, WRAP, WRAP, 0f, 10f, 0f, 0f, 0f);
+            d.topDotRadio = u.text("● AP", 12f, C_INFO, true);
+            u.add(d.topDots, d.topDotRadio, WRAP, WRAP, 0f, 10f, 0f, 0f, 0f);
+            u.add(top, d.topDots, WRAP, WRAP);
+            setVisible(d.topDots, false);
 
-            Object[] commaChip = makeStatusChip(u, top, "comma");
-            d.commaChip = commaChip[0];
-            d.commaChipIcon = commaChip[1];
-            d.commaChipText = commaChip[2];
-            Object[] gpsChip = makeStatusChip(u, top, "satellite");
-            d.gpsChip = gpsChip[0];
-            d.gpsChipIcon = gpsChip[1];
-            d.gpsChipText = gpsChip[2];
-            Object[] radioChip = makeStatusChip(u, top, "hotspot");
-            d.radioChip = radioChip[0];
-            d.radioChipIcon = radioChip[1];
-            d.radioChipText = radioChip[2];
-
-            d.healthChip = u.ll(0, G_CV);
-            u.pad(d.healthChip, 14f, 0f, 14f, 0f);
-            d.healthDot = u.view();
-            u.add(d.healthChip, d.healthDot, 10f, 10f);
-            d.healthText = u.text("", 14f, C_TEXT_2, true);
-            u.add(d.healthChip, d.healthText, WRAP, WRAP, 0f, 8f, 0f, 0f, 0f);
-            u.add(top, d.healthChip, WRAP, 36f, 0f, 6f, 0f, 0f, 0f);
+            d.messageText = u.singleLine(u.gravity(u.text("", 12.5f, C_INFO_TEXT, false), G_RIGHT_CV));
+            u.add(top, d.messageText, 0f, WRAP, 1f, 12f, 0f, 12f, 0f);
 
             d.countdownBtn = u.ll(0, G_CENTER);
-            u.bg(d.countdownBtn, C_BTN, C_BORDER_STRONG, 1f, 11f);
-            u.pad(d.countdownBtn, 10f, 0f, 12f, 0f);
+            u.bg(d.countdownBtn, C_INSET, C_BORDER_STRONG, 1f, 8f);
+            u.pad(d.countdownBtn, 9f, 0f, 10f, 0f);
             d.countdownIcon = u.icon("pause", C_MUTED, 2.2f);
-            u.add(d.countdownBtn, d.countdownIcon, 13f, 13f);
-            d.countdownText = u.text("", 13f, C_TEXT_2, true);
-            u.add(d.countdownBtn, d.countdownText, WRAP, WRAP, 0f, 6f, 0f, 0f, 0f);
+            u.add(d.countdownBtn, d.countdownIcon, 12f, 12f);
+            d.countdownText = u.text("", 12.5f, C_TEXT_2, true);
+            u.add(d.countdownBtn, d.countdownText, WRAP, WRAP, 0f, 5f, 0f, 0f, 0f);
             attachClickListener(d.countdownBtn, false, new Runnable() {
                 @Override
                 public void run() {
                     toggleAutoClosePauseFromUi();
                 }
             });
-            u.add(top, d.countdownBtn, WRAP, 36f, 0f, 12f, 0f, 0f, 0f);
+            u.add(top, d.countdownBtn, WRAP, 30f, 0f, 0f, 0f, 8f, 0f);
 
-            Object closeBtn = u.ll(0, G_CENTER);
-            u.bg(closeBtn, C_BTN, C_BORDER_STRONG, 1f, 12f);
-            u.add(closeBtn, u.icon("close", C_TEXT, 2.2f), 20f, 20f);
+            Object closeBtn = u.gravity(u.text("닫기", 13f, C_TEXT, true), G_CENTER);
+            u.bg(closeBtn, C_INSET, C_BORDER_STRONG, 1f, 8f);
             attachClickListener(closeBtn, new Runnable() {
                 @Override
                 public void run() {
                     hide();
                 }
             });
-            u.add(top, closeBtn, 44f, 44f, 0f, 12f, 0f, 0f, 0f);
+            u.add(top, closeBtn, 60f, 30f);
 
-            Object divider = u.view();
-            setBgColor.invoke(divider, C_DIVIDER);
-            u.add(root, divider, MATCH, 1f);
-
-            // ================= 상태 tab (1.5 : 1 : 0.95) =================
+            // ================= TAB 1: 타일 홈 (Concept E Bento Grid, 1.5 : 0.98 : 0.80) =================
             d.statusBody = u.ll(0, 0);
-            u.pad(d.statusBody, 20f, 14f, 20f, 0f);
             u.add(root, d.statusBody, MATCH, 0f, 1f, 0f, 0f, 0f, 0f);
 
-            // Card A: route guidance
-            Object cardA = makeCard(u, d.statusBody, 1.5f, false);
-            Object aHead = u.ll(0, G_CV);
-            u.add(aHead, u.text("경로 안내", 13f, C_MUTED, true), 0f, WRAP, 1f, 0f, 0f, 0f, 0f);
-            d.guideBadge = u.text("대기", 12f, C_TEXT_2, true);
-            u.pad(d.guideBadge, 10f, 3f, 10f, 3f);
-            u.add(aHead, d.guideBadge, WRAP, WRAP);
-            u.add(cardA, aHead, MATCH, WRAP);
+            // ---- Tile 1: Hero Speed + Road-Sign Event Spotlight ----
+            d.heroTile = u.ll(1, 0);
+            u.bg(d.heroTile, C_CARD, C_BORDER, 2f, 22f);
+            u.pad(d.heroTile, 22f, 18f, 22f, 16f);
+            u.add(d.statusBody, d.heroTile, 0f, MATCH, 1.5f, 0f, 0f, 12f, 0f);
 
-            d.guideBlock = u.ll(1, 0);
-            u.add(cardA, d.guideBlock, MATCH, 0f, 1f, 0f, 16f, 0f, 0f);
-            Object mainRow = u.ll(0, G_CV);
-            Object tile = u.ll(0, G_CENTER);
-            u.bg(tile, C_ACCENT, C_ACCENT, 0f, 26f);
-            d.turnIcon = u.icon("straight", C_ON_ACCENT, 2.6f);
-            u.add(tile, d.turnIcon, 82f, 82f);
-            u.add(mainRow, tile, 132f, 132f);
-            Object turnCol = u.ll(1, 0);
-            Object distRow = u.ll(0, 0x53); // BOTTOM | LEFT (baseline aligned by default)
-            d.turnDist = u.text("-", 80f, C_TEXT, true);
-            u.add(distRow, d.turnDist, WRAP, WRAP);
-            d.turnUnit = u.text("", 30f, C_TEXT_2, false);
-            u.add(distRow, d.turnUnit, WRAP, WRAP, 0f, 6f, 0f, 0f, 0f);
-            u.add(turnCol, distRow, MATCH, WRAP);
-            d.turnName = u.singleLine(u.text("", 28f, C_TEXT, true));
-            u.add(turnCol, d.turnName, MATCH, WRAP, 0f, 0f, 8f, 0f, 0f);
-            d.crossroad = u.singleLine(u.text("", 18f, C_MUTED, false));
-            u.add(turnCol, d.crossroad, MATCH, WRAP, 0f, 0f, 4f, 0f, 0f);
-            u.add(mainRow, turnCol, 0f, WRAP, 1f, 22f, 0f, 0f, 0f);
-            u.add(d.guideBlock, mainRow, MATCH, WRAP);
-            Object[] bar = makeBar(u, d.guideBlock, 10f, C_ACCENT, 18f);
-            d.barFill = bar[0];
-            d.barRest = bar[1];
-            u.vSpacer(d.guideBlock);
-            Object miniRow = u.ll(0, 0);
-            Object nextBox = u.inset(1);
-            u.pad(nextBox, 14f, 12f, 14f, 12f);
-            u.add(nextBox, u.text("다음 안내", 13f, C_MUTED, false), WRAP, WRAP);
-            d.nextText = u.singleLine(u.text("-", 19f, C_TEXT, false));
-            u.add(nextBox, d.nextText, MATCH, WRAP, 0f, 0f, 4f, 0f, 0f);
-            u.add(miniRow, nextBox, 0f, WRAP, 1f, 0f, 0f, 5f, 0f);
-            Object destBox = u.inset(1);
-            u.pad(destBox, 14f, 12f, 14f, 12f);
-            u.add(destBox, u.text("목적지까지", 13f, C_MUTED, false), WRAP, WRAP);
-            d.destText = u.singleLine(u.text("-", 19f, C_TEXT, false));
-            u.add(destBox, d.destText, MATCH, WRAP, 0f, 0f, 4f, 0f, 0f);
-            u.add(miniRow, destBox, 0f, WRAP, 1f, 5f, 0f, 0f, 0f);
-            u.add(d.guideBlock, miniRow, MATCH, WRAP);
-
-            d.emptyBlock = u.ll(1, G_CENTER);
-            Object emptyTile = u.ll(0, G_CENTER);
-            u.bg(emptyTile, C_BTN, C_BTN, 0f, 22f);
-            u.add(emptyTile, u.icon("flag", C_MUTED, 2f), 38f, 38f);
-            u.add(d.emptyBlock, emptyTile, 76f, 76f);
-            u.add(d.emptyBlock, u.text("경로 안내 없음", 22f, C_TEXT, true), WRAP, WRAP, 0f, 0f, 12f, 0f, 0f);
-            u.add(d.emptyBlock, u.gravity(u.text("순정 내비에서 목적지를 설정하면 회전 안내가 표시됩니다.\n지금은 카메라와 제한속도만 전송합니다.",
-                    15f, C_MUTED, false), G_CENTER), WRAP, WRAP, 0f, 0f, 10f, 0f, 0f);
-            u.add(cardA, d.emptyBlock, MATCH, 0f, 1f, 0f, 0f, 0f, 0f);
-
-            // Card B: speed & enforcement
-            Object cardB = makeCard(u, d.statusBody, 1f, false);
-            u.add(cardB, u.text("속도 · 단속", 13f, C_MUTED, true), WRAP, WRAP);
-            Object speedRow = u.ll(0, G_CV);
-            d.limitText = u.gravity(u.text("--", 46f, C_BG, true), G_CENTER);
-            u.bg(d.limitText, C_WHITE, C_SIGN_RED, 12f, 60f);
-            u.add(speedRow, d.limitText, 120f, 120f);
-            Object speedCol = u.ll(1, 0);
-            d.roadTypeText = u.text("제한속도", 13f, C_MUTED, false);
-            u.add(speedCol, d.roadTypeText, WRAP, WRAP);
+            Object heroTop = u.ll(0, G_CV);
+            d.roadSign = u.gravity(u.text("--", 29f, 0xFF111317, true), G_CENTER);
+            u.bg(d.roadSign, C_WHITE, C_SIGN_BLUE, 8f, 38f);
+            u.add(heroTop, d.roadSign, 76f, 76f);
+            Object spdCol = u.ll(1, 0);
+            d.roadLabel = u.singleLine(u.text("일반도로 · 순정 차속", 12f, C_MUTED, true));
+            u.add(spdCol, d.roadLabel, MATCH, WRAP);
             Object spdRow = u.ll(0, 0x53);
-            d.speedText = u.text("0", 48f, C_TEXT, true);
+            d.speedText = u.text("0", 54f, C_TEXT, true);
             u.add(spdRow, d.speedText, WRAP, WRAP);
-            u.add(spdRow, u.text("km/h", 17f, C_TEXT_2, false), WRAP, WRAP, 0f, 5f, 0f, 0f, 0f);
-            u.add(speedCol, spdRow, WRAP, WRAP, 0f, 0f, 4f, 0f, 0f);
-            u.add(speedCol, u.text("현재 차속", 13f, C_MUTED, false), WRAP, WRAP, 0f, 0f, 6f, 0f, 0f);
-            u.add(speedRow, speedCol, 0f, WRAP, 1f, 20f, 0f, 0f, 0f);
-            u.add(cardB, speedRow, MATCH, WRAP, 0f, 0f, 16f, 0f, 0f);
-            u.vSpacer(cardB);
+            u.add(spdRow, u.text("km/h", 16f, C_MUTED, true), WRAP, WRAP, 0f, 6f, 0f, 0f, 6f);
+            u.add(spdCol, spdRow, MATCH, WRAP, 0f, 0f, 2f, 0f, 0f);
+            u.add(heroTop, spdCol, 0f, WRAP, 1f, 16f, 0f, 10f, 0f);
+            d.eventPill = u.gravity(u.text("감시 중", 12.5f, C_INFO_TEXT, true), G_CENTER);
+            u.bg(d.eventPill, 0xFF1E2A3B, 0xFF1E2A3B, 0f, 14f);
+            u.pad(d.eventPill, 12f, 5f, 12f, 5f);
+            u.add(heroTop, d.eventPill, WRAP, WRAP);
+            u.add(d.heroTile, heroTop, MATCH, WRAP);
 
-            d.camBlock = u.inset(1);
-            u.pad(d.camBlock, 14f, 14f, 14f, 14f);
-            Object camHead = u.ll(0, G_CV);
-            d.camIcon = u.icon("camera", C_WARN, 2f);
-            u.add(camHead, d.camIcon, 18f, 18f);
-            d.camTitle = u.singleLine(u.text("", 16f, C_TEXT, false));
-            u.add(camHead, d.camTitle, 0f, WRAP, 1f, 8f, 0f, 8f, 0f);
-            d.camLimit = u.text("", 16f, C_WARN, true);
-            u.add(camHead, d.camLimit, WRAP, WRAP);
-            u.add(d.camBlock, camHead, MATCH, WRAP);
-            Object camDistRow = u.ll(0, 0x53);
-            d.camDist = u.text("", 32f, C_TEXT, true);
-            u.add(camDistRow, d.camDist, WRAP, WRAP);
-            u.add(camDistRow, u.text("m 앞", 16f, C_TEXT_2, false), WRAP, WRAP, 0f, 4f, 0f, 0f, 0f);
-            u.add(d.camBlock, camDistRow, MATCH, WRAP, 0f, 0f, 8f, 0f, 0f);
-            Object[] camBar = makeBar(u, d.camBlock, 6f, C_WARN, 8f);
-            d.camBarFill = camBar[0];
-            d.camBarRest = camBar[1];
-            u.add(cardB, d.camBlock, MATCH, WRAP);
+            Object heroDiv = u.view();
+            setBgColor.invoke(heroDiv, 0xFF2E3138);
+            u.add(d.heroTile, heroDiv, MATCH, 1f, 0f, 0f, 13f, 0f, 10f);
 
-            d.secBlock = u.inset(1);
-            u.pad(d.secBlock, 14f, 14f, 14f, 14f);
-            Object secHead = u.ll(0, G_CV);
-            u.add(secHead, u.icon("section", C_WARN, 2f), 18f, 18f);
-            d.secTitle = u.text("구간단속 중", 16f, C_TEXT, false);
-            u.add(secHead, d.secTitle, 0f, WRAP, 1f, 8f, 0f, 8f, 0f);
-            d.secLimit = u.text("", 16f, C_WARN, true);
-            u.add(secHead, d.secLimit, WRAP, WRAP);
-            u.add(d.secBlock, secHead, MATCH, WRAP);
-            Object secStats = u.ll(0, 0);
-            Object secRemainCol = u.ll(1, 0);
-            u.add(secRemainCol, u.text("남은 거리", 13f, C_MUTED, false), WRAP, WRAP);
-            Object secRemainRow = u.ll(0, 0x53);
-            d.secRemain = u.text("-", 26f, C_TEXT, true);
-            u.add(secRemainRow, d.secRemain, WRAP, WRAP);
-            d.secRemainUnit = u.text("", 15f, C_TEXT_2, false);
-            u.add(secRemainRow, d.secRemainUnit, WRAP, WRAP, 0f, 4f, 0f, 0f, 0f);
-            u.add(secRemainCol, secRemainRow, WRAP, WRAP, 0f, 0f, 4f, 0f, 0f);
-            u.add(secStats, secRemainCol, 0f, WRAP, 1f, 0f, 0f, 8f, 0f);
-            Object secAvgCol = u.ll(1, 0);
-            d.secAvgLabel = u.text("구간 평균", 13f, C_MUTED, false);
-            u.add(secAvgCol, d.secAvgLabel, WRAP, WRAP);
-            Object secAvgRow = u.ll(0, 0x53);
-            d.secAvg = u.text("-", 26f, C_OK, true);
-            u.add(secAvgRow, d.secAvg, WRAP, WRAP);
-            u.add(secAvgRow, u.text("km/h", 15f, C_TEXT_2, false), WRAP, WRAP, 0f, 4f, 0f, 0f, 0f);
-            u.add(secAvgCol, secAvgRow, WRAP, WRAP, 0f, 0f, 4f, 0f, 0f);
-            u.add(secStats, secAvgCol, 0f, WRAP, 1f, 0f, 0f, 0f, 0f);
-            u.add(d.secBlock, secStats, MATCH, WRAP, 0f, 0f, 10f, 0f, 0f);
-            u.add(cardB, d.secBlock, MATCH, WRAP);
-
-            d.noEnfBlock = u.inset(1);
-            u.pad(d.noEnfBlock, 16f, 16f, 16f, 16f);
-            u.add(d.noEnfBlock, u.gravity(u.text("감지된 단속 카메라 없음", 15f, C_MUTED, false), G_CENTER), MATCH, WRAP);
-            u.add(cardB, d.noEnfBlock, MATCH, WRAP);
-
-            // Card C: connection summary (콤마 기기 / 차량 GPS / 무선)
-            Object cardC = makeCard(u, d.statusBody, 0.95f, true);
-            u.pad(cardC, 18f, 18f, 18f, 18f);
-            u.add(cardC, u.text("연결", 13f, C_MUTED, true), WRAP, WRAP);
-            Object[] commaTile = makeConnTile(u, cardC, "콤마 기기", "comma", false, 10f);
-            d.commaTileIcon = commaTile[0];
-            d.commaTileValue = commaTile[1];
-            d.commaTileSub = commaTile[2];
-            Object[] gpsTile = makeConnTile(u, cardC, "차량 GPS", "satellite", true, 10f);
-            d.gpsTileIcon = gpsTile[0];
-            d.gpsTileValue = gpsTile[1];
-            d.gpsTileSub = gpsTile[2];
-            d.gpsMeterFill = gpsTile[3];
-            d.gpsMeterRest = gpsTile[4];
-            Object[] radioTile = makeConnTile(u, cardC, "무선", "hotspot", false, 10f);
-            d.radioTileIcon = radioTile[0];
-            d.radioTileValue = radioTile[1];
-            d.radioTileSub = radioTile[2];
-
-            // ================= 설정 tab (1.1 : 0.9 : 1.1) =================
-            d.settingsBody = u.ll(0, 0);
-            u.pad(d.settingsBody, 20f, 14f, 20f, 0f);
-            u.add(root, d.settingsBody, MATCH, 0f, 1f, 0f, 0f, 0f, 0f);
-
-            // Card S1: wireless & transmit & control
-            Object cardS1 = makeCard(u, d.settingsBody, 1.1f, false);
-            u.add(cardS1, u.text("무선 · 제어", 13f, C_MUTED, true), WRAP, WRAP);
-            u.add(cardS1, u.text("부팅 시 무선 모드", 15f, C_TEXT, false), WRAP, WRAP, 0f, 0f, 10f, 0f, 0f);
-            Object segGroup = u.ll(0, G_CV);
-            u.bg(segGroup, C_INSET, C_BORDER, 1f, 12f);
-            u.pad(segGroup, 4f, 4f, 4f, 4f);
-            d.segAp = makeSegment(u, segGroup, "핫스팟(AP)", 44f, 15f, true, new Runnable() {
-                @Override
-                public void run() {
-                    setBootWirelessModeFromUi("ap");
-                }
-            });
-            d.segWifi = makeSegment(u, segGroup, "WiFi(Client)", 44f, 15f, false, new Runnable() {
-                @Override
-                public void run() {
-                    setBootWirelessModeFromUi("wifi");
-                }
-            });
-            d.segOff = makeSegment(u, segGroup, "끄기(수동)", 44f, 15f, false, new Runnable() {
-                @Override
-                public void run() {
-                    setBootWirelessModeFromUi("off");
-                }
-            });
-            u.add(cardS1, segGroup, MATCH, WRAP, 0f, 0f, 8f, 0f, 0f);
-            d.modeDesc = u.text("", 14f, C_TEXT_2, false);
-            u.add(cardS1, d.modeDesc, MATCH, WRAP, 0f, 0f, 8f, 0f, 0f);
-            u.add(cardS1, u.text("핫스팟과 WiFi(Client)는 동시에 쓸 수 없습니다.", 13f, C_FAINT, false),
+            // Idle Event Zone
+            d.evZoneIdle = u.ll(0, G_CV);
+            Object idleShield = createSignImageView(sysContext);
+            setSignBitmap(idleShield, "idle", u.dp(76f));
+            u.add(d.evZoneIdle, idleShield, 76f, 76f);
+            Object idleCol = u.ll(1, 0);
+            u.add(idleCol, u.text("전방 카메라 · 방지턱 없음", 21f, 0xFFE2E8F0, true), MATCH, WRAP);
+            u.add(idleCol, u.text("감지 시 표지판 심볼과 빨간 제한속도 원으로 즉시 전환됩니다.", 13.5f, C_MUTED, false),
                     MATCH, WRAP, 0f, 0f, 4f, 0f, 0f);
-            u.vSpacer(cardS1);
-            Object txRow = u.ll(0, G_CV);
-            u.bg(txRow, C_INSET, C_BORDER, 1f, 12f);
-            u.pad(txRow, 16f, 0f, 12f, 0f);
-            u.add(txRow, u.text("콤마 데이터 전송", 15f, C_TEXT, false), 0f, WRAP, 1f, 0f, 0f, 0f, 0f);
-            d.txTrack = u.ll(0, G_RIGHT_CV);
-            u.pad(d.txTrack, 3f, 3f, 3f, 3f);
-            Object knob = u.view();
-            u.bg(knob, C_WHITE, C_WHITE, 0f, 12f);
-            u.add(d.txTrack, knob, 24f, 24f);
-            u.add(txRow, d.txTrack, 54f, 30f);
-            attachClickListener(txRow, new Runnable() {
+            u.add(d.evZoneIdle, idleCol, 0f, WRAP, 1f, 18f, 0f, 0f, 0f);
+            u.add(d.heroTile, d.evZoneIdle, MATCH, 0f, 1f, 0f, 0f, 0f, 0f);
+
+            // Active Event Zone (3 camera types / bump / school / section)
+            d.evZoneActive = u.ll(0, G_CV);
+            d.evSignImg = createSignImageView(sysContext);
+            u.add(d.evZoneActive, d.evSignImg, 92f, 92f);
+            Object evInfoCol = u.ll(1, 0);
+            Object evHeadRow = u.ll(0, G_CV);
+            d.evTitle = u.singleLine(u.text("", 21f, C_TEXT, true));
+            u.add(evHeadRow, d.evTitle, WRAP, WRAP);
+            d.evBadge = u.gravity(u.text("", 12f, C_ON_ACCENT, true), G_CENTER);
+            u.pad(d.evBadge, 7f, 2f, 7f, 2f);
+            u.add(evHeadRow, d.evBadge, WRAP, WRAP, 0f, 8f, 0f, 0f, 0f);
+            u.add(evHeadRow, u.view(), 0f, 1f, 1f, 0f, 0f, 0f, 0f);
+            d.evSecLimit = u.singleLine(u.text("", 14f, C_ACCENT, true));
+            u.add(evHeadRow, d.evSecLimit, WRAP, WRAP);
+            u.add(evInfoCol, evHeadRow, MATCH, WRAP);
+
+            d.evDistRow = u.ll(0, 0x53);
+            d.evMainNum = u.text("", 50f, 0xFFFFFFFF, true);
+            u.add(d.evDistRow, d.evMainNum, WRAP, WRAP);
+            d.evMainUnit = u.text("", 19f, C_TEXT_2, true);
+            u.add(d.evDistRow, d.evMainUnit, WRAP, WRAP, 0f, 6f, 0f, 0f, 4f);
+            u.add(d.evDistRow, u.view(), 0f, 1f, 1f, 0f, 0f, 0f, 0f);
+            d.evExcess = u.text("", 13.5f, 0xFFF87171, true);
+            u.add(d.evDistRow, d.evExcess, WRAP, WRAP, 0f, 0f, 0f, 0f, 6f);
+            u.add(evInfoCol, d.evDistRow, MATCH, WRAP, 0f, 0f, 2f, 0f, 0f);
+
+            d.evSecSectionStats = u.ll(0, 0);
+            Object srCol = u.ll(1, 0);
+            u.add(srCol, u.text("남은 거리", 12f, 0xFF8EA599, false), WRAP, WRAP);
+            Object srRow = u.ll(0, 0x53);
+            d.evSecRemain = u.text("-", 32f, C_TEXT, true);
+            u.add(srRow, d.evSecRemain, WRAP, WRAP);
+            d.evSecRemainUnit = u.text("", 15f, 0xFF9BB0A5, false);
+            u.add(srRow, d.evSecRemainUnit, WRAP, WRAP, 0f, 4f, 0f, 0f, 3f);
+            u.add(srCol, srRow, WRAP, WRAP, 0f, 0f, 2f, 0f, 0f);
+            u.add(d.evSecSectionStats, srCol, 0f, WRAP, 1f, 0f, 0f, 10f, 0f);
+            Object saCol = u.ll(1, 0);
+            d.evSecAvgLabel = u.text("평균 속도", 12f, 0xFF8EA599, false);
+            u.add(saCol, d.evSecAvgLabel, WRAP, WRAP);
+            Object saRow = u.ll(0, 0x53);
+            d.evSecAvg = u.text("-", 32f, C_OK, true);
+            u.add(saRow, d.evSecAvg, WRAP, WRAP);
+            u.add(saRow, u.text("km/h", 15f, 0xFF9BB0A5, false), WRAP, WRAP, 0f, 4f, 0f, 0f, 3f);
+            u.add(saCol, saRow, WRAP, WRAP, 0f, 0f, 2f, 0f, 0f);
+            u.add(d.evSecSectionStats, saCol, 0f, WRAP, 1f, 0f, 0f, 0f, 0f);
+            u.add(evInfoCol, d.evSecSectionStats, MATCH, WRAP, 0f, 0f, 6f, 0f, 0f);
+            setVisible(d.evSecSectionStats, false);
+
+            d.evBarWrap = u.ll(1, 0);
+            Object[] evBar = makeBar(u, d.evBarWrap, 10f, C_WARN, 8f);
+            d.evBarFill = evBar[0];
+            d.evBarRest = evBar[1];
+            u.add(evInfoCol, d.evBarWrap, MATCH, WRAP);
+
+            u.add(d.evZoneActive, evInfoCol, 0f, WRAP, 1f, 18f, 0f, 0f, 0f);
+            u.add(d.heroTile, d.evZoneActive, MATCH, 0f, 1f, 0f, 0f, 0f, 0f);
+            setVisible(d.evZoneActive, false);
+
+            // Secondary simultaneous event bar (e.g., bump + camera at the same time)
+            d.evSecStrip = u.ll(0, G_CV);
+            u.bg(d.evSecStrip, 0xFF2A2113, C_BUMP_YELLOW_DARK, 1.5f, 12f);
+            u.pad(d.evSecStrip, 10f, 6f, 14f, 6f);
+            d.evSecIcon = createSignImageView(sysContext);
+            u.add(d.evSecStrip, d.evSecIcon, 30f, 30f);
+            d.evSecText = u.singleLine(u.text("", 14f, 0xFFFEF08A, true));
+            u.add(d.evSecStrip, d.evSecText, 0f, WRAP, 1f, 8f, 0f, 8f, 0f);
+            d.evSecDist = u.text("", 16f, 0xFFFDE047, true);
+            u.add(d.evSecStrip, d.evSecDist, WRAP, WRAP);
+            u.add(d.heroTile, d.evSecStrip, MATCH, WRAP, 0f, 0f, 8f, 0f, 0f);
+            setVisible(d.evSecStrip, false);
+
+            Object heroFoot = u.ll(0, G_CV);
+            d.heroRouteText = u.singleLine(u.text("경로 안내 없음 · 단속/방지턱 5Hz 전송", 12f, 0xFF7E7A72, false));
+            u.add(heroFoot, d.heroRouteText, 0f, WRAP, 1f, 0f, 0f, 8f, 0f);
+            d.heroCodeText = u.text("nSdiType=-1", 12f, 0xFF7E7A72, false);
+            u.add(heroFoot, d.heroCodeText, WRAP, WRAP);
+            u.add(d.heroTile, heroFoot, MATCH, WRAP, 0f, 0f, 10f, 0f, 0f);
+
+            // ---- Tile 2: Middle Direct-Action Stack (0.98) ----
+            Object midCol = u.ll(1, 0);
+            u.add(d.statusBody, midCol, 0f, MATCH, 0.98f, 0f, 0f, 12f, 0f);
+
+            Object toggleRow = u.ll(0, 0);
+            u.add(midCol, toggleRow, MATCH, 0f, 1f, 0f, 0f, 0f, 12f);
+
+            d.txTile = u.ll(1, 0);
+            u.bg(d.txTile, C_CARD, C_BORDER, 1f, 20f);
+            u.pad(d.txTile, 16f, 15f, 16f, 15f);
+            u.add(d.txTile, u.text("콤마 전송", 12f, C_MUTED, true), WRAP, WRAP);
+            u.vSpacer(d.txTile);
+            d.txVal = u.text("ON", 28f, C_OK, true);
+            u.add(d.txTile, d.txVal, WRAP, WRAP);
+            u.vSpacer(d.txTile);
+            d.txSub = u.singleLine(u.text("-", 12f, C_FAINT, false));
+            u.add(d.txTile, d.txSub, MATCH, WRAP);
+            attachClickListener(d.txTile, new Runnable() {
                 @Override
                 public void run() {
                     toggleCommaTxFromUi();
                 }
             });
-            u.add(cardS1, txRow, MATCH, 46f);
-            u.add(cardS1, u.text("끄면 UDP 7706 · TCP 7709 전송과 콤마 탐색을 멈춥니다.", 13f, C_FAINT, false),
-                    MATCH, WRAP, 0f, 0f, 6f, 0f, 0f);
-            Object secAvgCtrlRow = u.ll(0, G_CV);
-            u.bg(secAvgCtrlRow, C_INSET, C_BORDER, 1f, 12f);
-            u.pad(secAvgCtrlRow, 16f, 0f, 12f, 0f);
-            u.add(secAvgCtrlRow, u.text("구간단속 평균속도 탄력제어", 15f, C_TEXT, false), 0f, WRAP, 1f, 0f, 0f, 0f, 0f);
-            d.secAvgTrack = u.ll(0, G_LEFT_CV);
-            u.pad(d.secAvgTrack, 3f, 3f, 3f, 3f);
-            Object secAvgKnob = u.view();
-            u.bg(secAvgKnob, C_WHITE, C_WHITE, 0f, 12f);
-            u.add(d.secAvgTrack, secAvgKnob, 24f, 24f);
-            u.add(secAvgCtrlRow, d.secAvgTrack, 54f, 30f);
-            attachClickListener(secAvgCtrlRow, new Runnable() {
+            u.add(toggleRow, d.txTile, 0f, MATCH, 1f, 0f, 0f, 6f, 0f);
+
+            d.secTile = u.ll(1, 0);
+            u.bg(d.secTile, C_CARD, C_BORDER, 1f, 20f);
+            u.pad(d.secTile, 16f, 15f, 16f, 15f);
+            u.add(d.secTile, u.text("탄력제어", 12f, C_MUTED, true), WRAP, WRAP);
+            u.vSpacer(d.secTile);
+            d.secVal = u.text("OFF", 28f, C_MUTED, true);
+            u.add(d.secTile, d.secVal, WRAP, WRAP);
+            u.vSpacer(d.secTile);
+            d.secSub = u.singleLine(u.text("적용율 100%", 12f, C_FAINT, false));
+            u.add(d.secTile, d.secSub, MATCH, WRAP);
+            attachClickListener(d.secTile, new Runnable() {
                 @Override
                 public void run() {
                     toggleSectionAvgControlFromUi();
                 }
             });
-            u.add(cardS1, secAvgCtrlRow, MATCH, 46f, 0f, 0f, 10f, 0f, 0f);
-            u.add(cardS1, u.text("평균속도가 낮으면 크루즈 목표속도까지 제한 해제 (종점 감속 유지)", 13f, C_FAINT, false),
-                    MATCH, WRAP, 0f, 0f, 6f, 0f, 0f);
+            u.add(toggleRow, d.secTile, 0f, MATCH, 1f, 6f, 0f, 0f, 0f);
 
-            // Card S2: shortcuts
-            Object cardS2 = makeCard(u, d.settingsBody, 0.9f, false);
-            u.pad(cardS2, 18f, 18f, 18f, 18f);
-            u.add(cardS2, u.text("바로가기", 13f, C_MUTED, true), WRAP, WRAP, 0f, 0f, 0f, 0f, 12f);
-            makeShortcutButton(u, cardS2, "hotspot", C_ACCENT, "핫스팟(AP) 설정", null, true, new Runnable() {
+            // Speed Bump Fallback Distance Tile (stepper + 1-tap presets!)
+            d.bumpTile = u.ll(1, 0);
+            u.bg(d.bumpTile, C_BUMP_BG, C_BUMP_BORDER, 1.5f, 20f);
+            u.pad(d.bumpTile, 16f, 14f, 16f, 14f);
+            Object btHead = u.ll(0, G_CV);
+            u.add(btHead, u.text("방지턱 예상 거리", 12.5f, C_ACCENT, true), 0f, WRAP, 1f, 0f, 0f, 0f, 0f);
+            d.bumpTileBadge = u.text("클수록 늦게 감속", 11.5f, 0xFFA79578, true);
+            u.add(btHead, d.bumpTileBadge, WRAP, WRAP);
+            u.add(d.bumpTile, btHead, MATCH, WRAP);
+            u.vSpacer(d.bumpTile);
+
+            Object stepRow = u.ll(0, G_CV);
+            Object bumpMinus = u.gravity(u.text("−", 24f, C_TEXT, true), G_CENTER);
+            u.bg(bumpMinus, C_BUMP_BTN, 0xFF594429, 1f, 12f);
+            attachClickListener(bumpMinus, new Runnable() {
+                @Override
+                public void run() {
+                    adjustBumpFallbackDistFromUi(-BUMP_FALLBACK_STEP_M);
+                }
+            });
+            u.add(stepRow, bumpMinus, 48f, 44f);
+            d.bumpDistVal = u.gravity(u.text(bumpFallbackStartDistM + "m", 38f, C_TEXT, true), G_CENTER);
+            u.add(stepRow, d.bumpDistVal, 0f, WRAP, 1f, 0f, 0f, 0f, 0f);
+            Object bumpPlus = u.gravity(u.text("+", 24f, C_TEXT, true), G_CENTER);
+            u.bg(bumpPlus, C_BUMP_BTN, 0xFF594429, 1f, 12f);
+            attachClickListener(bumpPlus, new Runnable() {
+                @Override
+                public void run() {
+                    adjustBumpFallbackDistFromUi(BUMP_FALLBACK_STEP_M);
+                }
+            });
+            u.add(stepRow, bumpPlus, 48f, 44f);
+            u.add(d.bumpTile, stepRow, MATCH, WRAP);
+            u.vSpacer(d.bumpTile);
+
+            Object presetRow = u.ll(0, G_CV);
+            for (int i = 0; i < BUMP_PRESETS_M.length; i++) {
+                final int presetVal = BUMP_PRESETS_M[i];
+                Object pb = u.gravity(u.text(String.valueOf(presetVal), 12f, 0xFFC9B99F, true), G_CENTER);
+                u.bg(pb, 0xFF2C261D, C_BUMP_BORDER, 1f, 6f);
+                attachClickListener(pb, new Runnable() {
+                    @Override
+                    public void run() {
+                        setBumpFallbackDistFromUi(presetVal);
+                    }
+                });
+                u.add(presetRow, pb, 0f, 28f, 1f, i == 0 ? 0f : 5f, 0f, 0f, 0f);
+                d.bumpPresetBtns[i] = pb;
+            }
+            u.add(d.bumpTile, presetRow, MATCH, WRAP);
+            u.add(midCol, d.bumpTile, MATCH, 0f, 1.12f, 0f, 0f, 0f, 0f);
+
+            // ---- Tile 3: Right GPS & Wireless Summary (0.80, auto-hidden on narrow split width) ----
+            d.rightCol = u.ll(1, 0);
+            u.add(d.statusBody, d.rightCol, 0f, MATCH, 0.8f, 0f, 0f, 0f, 0f);
+
+            Object gpsTile = u.ll(1, 0);
+            u.bg(gpsTile, C_CARD, C_BORDER, 1f, 20f);
+            u.pad(gpsTile, 16f, 15f, 16f, 15f);
+            u.add(gpsTile, u.text("차량 GPS", 12f, C_MUTED, true), WRAP, WRAP);
+            u.vSpacer(gpsTile);
+            d.gpsTileValue = u.singleLine(u.text("대기 중", 24f, C_OK, true));
+            u.add(gpsTile, d.gpsTileValue, MATCH, WRAP);
+            u.vSpacer(gpsTile);
+            d.gpsTileSub = u.singleLine(u.text("위성 신호 대기 중", 12f, C_MUTED, false));
+            u.add(gpsTile, d.gpsTileSub, MATCH, WRAP);
+            Object[] gpsBar = makeBar(u, gpsTile, 6f, C_OK, 6f);
+            d.gpsMeterFill = gpsBar[0];
+            d.gpsMeterRest = gpsBar[1];
+            u.add(d.rightCol, gpsTile, MATCH, 0f, 1f, 0f, 0f, 0f, 12f);
+
+            Object radioTile = u.ll(1, 0);
+            u.bg(radioTile, C_CARD, C_BORDER, 1f, 20f);
+            u.pad(radioTile, 16f, 15f, 16f, 15f);
+            d.radioTileLabel = u.singleLine(u.text("무선", 12f, C_MUTED, true));
+            u.add(radioTile, d.radioTileLabel, MATCH, WRAP);
+            u.vSpacer(radioTile);
+            d.radioTileValue = u.singleLine(u.text("확인 중", 21f, C_TEXT, true));
+            u.add(radioTile, d.radioTileValue, MATCH, WRAP);
+            d.radioTileSub = u.singleLine(u.text("-", 12f, C_MUTED, false));
+            u.add(radioTile, d.radioTileSub, MATCH, WRAP, 0f, 0f, 3f, 0f, 0f);
+            u.vSpacer(radioTile);
+            u.add(radioTile, u.text("설정 · 업데이트 · 덤프 ›", 12f, C_ACCENT, true), WRAP, WRAP);
+            attachClickListener(radioTile, new Runnable() {
+                @Override
+                public void run() {
+                    selectTabFromUi("settings");
+                }
+            });
+            u.add(d.rightCol, radioTile, MATCH, 0f, 1f, 0f, 0f, 0f, 0f);
+
+            // ================= TAB 2: 무선 · 도구 (2-column Concept E layout, ZERO overflow) =================
+            d.settingsBody = u.ll(0, 0);
+            u.add(root, d.settingsBody, MATCH, 0f, 1f, 0f, 0f, 0f, 0f);
+
+            Object cfgLeft = u.ll(1, 0);
+            u.bg(cfgLeft, C_CARD, C_BORDER, 1f, 22f);
+            u.pad(cfgLeft, 22f, 20f, 22f, 20f);
+            u.add(cfgLeft, u.text("부팅 시 무선 모드", 13f, C_ACCENT, true), WRAP, WRAP);
+            Object segGroup = u.ll(0, 0);
+            u.add(cfgLeft, segGroup, MATCH, WRAP, 0f, 0f, 10f, 0f, 0f);
+            d.segAp = makeSegment(u, segGroup, "핫스팟(AP)", 56f, 15.5f, true, new Runnable() {
+                @Override
+                public void run() {
+                    setBootWirelessModeFromUi("ap");
+                }
+            });
+            d.segWifi = makeSegment(u, segGroup, "WiFi(Client)", 56f, 15.5f, false, new Runnable() {
+                @Override
+                public void run() {
+                    setBootWirelessModeFromUi("wifi");
+                }
+            });
+            d.segOff = makeSegment(u, segGroup, "끄기(수동)", 56f, 15.5f, false, new Runnable() {
+                @Override
+                public void run() {
+                    setBootWirelessModeFromUi("off");
+                }
+            });
+            d.modeDesc = u.text("", 13f, C_MUTED, false);
+            u.add(cfgLeft, d.modeDesc, MATCH, WRAP, 0f, 0f, 10f, 0f, 0f);
+            u.vSpacer(cfgLeft);
+
+            u.add(cfgLeft, u.text("바로가기 · 도구", 13f, C_ACCENT, true), WRAP, WRAP, 0f, 0f, 0f, 0f, 10f);
+            Object scRow1 = u.ll(0, 0);
+            makeToolTile(u, scRow1, "핫스팟(AP) 설정", C_TEXT, null, true, new Runnable() {
                 @Override
                 public void run() {
                     openHotspotSettingsFromUi();
                 }
             });
-            makeShortcutButton(u, cardS2, "wifi", C_INFO, "WiFi(Client) 설정", null, false, new Runnable() {
+            makeToolTile(u, scRow1, "WiFi(Client) 설정", C_TEXT, null, false, new Runnable() {
                 @Override
                 public void run() {
                     openWifiClientSettingsFromUi();
                 }
             });
-            makeShortcutButton(u, cardS2, "sliders", C_MUTED, "엔지니어링 WiFi", null, false, new Runnable() {
+            u.add(cfgLeft, scRow1, MATCH, 56f, 0f, 0f, 0f, 0f, 8f);
+
+            Object scRow2 = u.ll(0, 0);
+            makeToolTile(u, scRow2, "엔지니어링 WiFi", C_TEXT, null, true, new Runnable() {
                 @Override
                 public void run() {
                     openEngineeringWifiFromUi();
                 }
             });
-            d.updateHint = makeShortcutButton(u, cardS2, "refresh", C_OK, "업데이트", "v" + BRIDGE_VERSION, false, new Runnable() {
+            d.updateHint = makeToolTile(u, scRow2, "업데이트 확인", C_OK, "v" + BRIDGE_VERSION, false, new Runnable() {
                 @Override
                 public void run() {
                     triggerManualUpdateFromUi();
                 }
             });
-            makeShortcutButton(u, cardS2, "download", C_VIOLET, "TBT 정밀 덤프", "USB 저장", false, new Runnable() {
+            u.add(cfgLeft, scRow2, MATCH, 56f, 0f, 0f, 0f, 0f, 8f);
+
+            Object dumpRow = u.ll(0, G_CV);
+            u.bg(dumpRow, C_BTN, C_BORDER_STRONG, 1f, 12f);
+            u.pad(dumpRow, 16f, 0f, 14f, 0f);
+            u.add(dumpRow, u.text("TBT 정밀 덤프", 14.5f, C_TEXT, true), 0f, WRAP, 1f, 0f, 0f, 0f, 0f);
+            Object dumpBadge = u.gravity(u.text("USB 저장", 12f, C_VIOLET, true), G_CENTER);
+            u.bg(dumpBadge, 0xFF1D1930, 0xFF3A3060, 1f, 7f);
+            u.pad(dumpBadge, 10f, 4f, 10f, 4f);
+            u.add(dumpRow, dumpBadge, WRAP, WRAP);
+            attachClickListener(dumpRow, new Runnable() {
                 @Override
                 public void run() {
                     triggerManualDumpFromUi();
                 }
             });
+            u.add(cfgLeft, dumpRow, MATCH, 52f);
+            u.add(d.settingsBody, cfgLeft, 0f, MATCH, 0.96f, 0f, 0f, 12f, 0f);
 
-            // Card S3: diagnostics
-            Object cardS3 = makeCard(u, d.settingsBody, 1.1f, true);
-            u.add(cardS3, u.text("점검 정보", 13f, C_MUTED, true), WRAP, WRAP, 0f, 0f, 0f, 0f, 4f);
-            d.diagIp = makeDiagRow(u, cardS3, "이 기기 IP");
+            // Right Diagnostics Card (11 hairline rows, fits comfortably inside 404dp)
+            Object cfgRight = u.ll(1, 0);
+            u.bg(cfgRight, C_CARD, C_BORDER, 1f, 22f);
+            u.pad(cfgRight, 22f, 18f, 22f, 14f);
+            u.add(cfgRight, u.text("네트워크 · 센서 점검", 13f, C_ACCENT, true), WRAP, WRAP, 0f, 0f, 0f, 0f, 6f);
+            d.diagIp = makeDiagRow(u, cfgRight, "이 기기 IP");
             setTextColor(d.diagIp, C_INFO_TEXT);
             setBold(d.diagIp, true);
-            d.diagComma = makeDiagRow(u, cardS3, "콤마 기기");
-            d.diagTargets = makeDiagRow(u, cardS3, "전송 대상");
-            d.diagRoute = makeDiagRow(u, cardS3, "경로 전송 (TCP 7709)");
-            d.diagGpsStatus = makeDiagRow(u, cardS3, "GPS 상태");
-            d.diagGpsPos = makeDiagRow(u, cardS3, "GPS 위치");
-            d.diagRadio = makeDiagRow(u, cardS3, "무선 상태");
-            d.diagBridge = makeDiagRow(u, cardS3, "브릿지");
-            d.diagCpu = makeDiagRow(u, cardS3, "CPU");
-            d.diagRam = makeDiagRow(u, cardS3, "RAM");
-
-            // ================= Status strip (34dp) =================
-            Object strip = u.ll(0, G_CV);
-            u.pad(strip, 22f, 0f, 22f, 0f);
-            u.add(strip, u.text("MAP 버튼 3번 누르면 열기 / 닫기", 13f, C_FAINT, false), WRAP, WRAP);
-            d.messageText = u.singleLine(u.gravity(u.text("", 13f, C_INFO_TEXT, false), G_RIGHT_CV));
-            u.add(strip, d.messageText, 0f, WRAP, 1f, 16f, 0f, 0f, 0f);
-            u.add(root, strip, MATCH, 34f);
+            d.diagComma = makeDiagRow(u, cfgRight, "콤마 기기");
+            d.diagTargets = makeDiagRow(u, cfgRight, "전송 대상");
+            d.diagRoute = makeDiagRow(u, cfgRight, "경로 전송 (TCP 7709)");
+            d.diagGpsStatus = makeDiagRow(u, cfgRight, "GPS 상태");
+            d.diagGpsPos = makeDiagRow(u, cfgRight, "GPS 위치");
+            d.diagRadio = makeDiagRow(u, cfgRight, "무선 상태");
+            d.diagBridge = makeDiagRow(u, cfgRight, "브릿지");
+            d.diagCpu = makeDiagRow(u, cfgRight, "CPU");
+            d.diagRam = makeDiagRow(u, cfgRight, "RAM");
+            d.diagBump = makeDiagRow(u, cfgRight, "방지턱 예상 거리");
+            setTextColor(d.diagBump, C_ACCENT);
+            setBold(d.diagBump, true);
+            u.add(d.settingsBody, cfgRight, 0f, MATCH, 1.14f, 0f, 0f, 0f, 0f);
 
             styleSegment(u, d.segAp, false);
             styleSegment(u, d.segWifi, false);
@@ -7185,6 +7716,22 @@ public class CarrotBridgeMain {
             d.tab = "status";
             applyTab(u, d);
             return root;
+        }
+
+        private static Object makeToolTile(U u, Object parent, String label, int labelColor, String sub,
+                                           boolean first, Runnable action) throws Exception {
+            Object btn = u.ll(1, G_CENTER);
+            u.bg(btn, C_BTN, C_BORDER_STRONG, 1f, 12f);
+            Object tv = u.singleLine(u.text(label, 14f, labelColor, true));
+            u.add(btn, tv, WRAP, WRAP);
+            Object trailing = tv;
+            if (sub != null) {
+                trailing = u.text(sub, 11.5f, C_MUTED, false);
+                u.add(btn, trailing, WRAP, WRAP, 0f, 0f, 2f, 0f, 0f);
+            }
+            attachClickListener(btn, action);
+            u.add(parent, btn, 0f, MATCH, 1f, first ? 0f : 8f, 0f, 0f, 0f);
+            return trailing;
         }
 
         private static final int[] OVERLAY_WINDOW_TYPES = new int[]{2020, 2008, 2009, 2005};
@@ -7682,42 +8229,46 @@ public class CarrotBridgeMain {
                 boolean usbWifi = isUsbWlanIfaceName(wlanIface);
                 boolean apMode = panel.apMode;
                 boolean radioOn = panel.radioOn;
-                String radioIcon = panel.radioIcon;
                 int radioTone = panel.radioTone;
                 String bootMode = currentBootWirelessMode();
                 int routePts = panel.routePts;
+                String radioDetail = panel.radioSub;
+
+                // Auto-detect narrow split-screen window width (< 1050dp) so rightCol hides cleanly
+                int rootW = 0;
+                try {
+                    rootW = ((Integer) Class.forName("android.view.View").getMethod("getWidth").invoke(d.root)).intValue();
+                } catch (Throwable ignored) {
+                }
+                boolean compactSplit = (rootW > 0 && rootW < u.dp(1050f));
+                if (!d.splitCompactInit || d.splitCompactApplied != compactSplit || !statusTab) {
+                    setVisible(d.rightCol, !compactSplit);
+                    setVisible(d.topDots, compactSplit || !statusTab);
+                    d.splitCompactApplied = compactSplit;
+                    d.splitCompactInit = true;
+                } else {
+                    setVisible(d.topDots, false);
+                }
 
                 // ---------- Top bar ----------
                 setTextIfChanged(d.versionPill, versionText);
-                d.commaChipKey = applyChipTone(u, d.commaChip, d.commaChipIcon, d.commaChipText, "comma", commaTone, d.commaChipKey);
-                setTextIfChanged(d.commaChipText, !txOn ? "꺼짐" : (commaAlive ? commaIp : "찾는 중"));
-                d.gpsChipKey = applyChipTone(u, d.gpsChip, d.gpsChipIcon, d.gpsChipText, "satellite", gpsTone, d.gpsChipKey);
-                setTextIfChanged(d.gpsChipText, formatGpsSatUsedText(st, now));
-                d.radioChipKey = applyChipTone(u, d.radioChip, d.radioChipIcon, d.radioChipText, radioIcon, radioTone, d.radioChipKey);
-                setTextIfChanged(d.radioChipText,
-                        usbWifi ? (apMode ? "USB AP" : (ip.isEmpty() ? "꺼짐" : "USB WiFi"))
-                                : (apMode ? "핫스팟" : (ip.isEmpty() ? "꺼짐" : "WiFi")));
-
-                int health = computeDashHealth(txOn, commaAlive, gpsState);
-                String healthKey = "h" + health;
-                if (!healthKey.equals(d.healthKey)) {
-                    int[] t = TONES[health == 0 ? TONE_OK : (health == 1 ? TONE_WARN : TONE_OFF)];
-                    u.bg(d.healthChip, t[1], t[2], 1f, 18f);
-                    u.bg(d.healthDot, t[0], t[0], 0f, 5f);
-                    setTextColor(d.healthText, health == 0 ? 0xFF6EE7B7 : (health == 1 ? 0xFFFCD34D : C_TEXT_2));
-                    d.healthKey = healthKey;
-                }
-                setTextIfChanged(d.healthText, health == 0 ? "정상" : (health == 1 ? "확인 필요" : "전송 꺼짐"));
+                String shortComma = !txOn ? "꺼짐" : (commaAlive ? commaIp.replaceFirst("^\\d+\\.\\d+\\.\\d+", "") : "찾는 중");
+                setTextIfChanged(d.topDotComma, "● " + shortComma);
+                setTextColor(d.topDotComma, TONES[commaTone][0]);
+                setTextIfChanged(d.topDotGps, "● " + formatGpsSatUsedText(st, now));
+                setTextColor(d.topDotGps, TONES[gpsTone][0]);
+                setTextIfChanged(d.topDotRadio, "● " + (usbWifi ? (apMode ? "USB AP" : (ip.isEmpty() ? "꺼짐" : "USB")) : (apMode ? "AP" : (ip.isEmpty() ? "꺼짐" : "WiFi"))));
+                setTextColor(d.topDotRadio, TONES[radioTone][0]);
 
                 boolean timerPaused = autoClosePaused;
                 int wantedCountdownStyle = timerPaused ? 1 : 0;
                 if (d.countdownStyleState != wantedCountdownStyle) {
                     if (timerPaused) {
-                        u.bg(d.countdownBtn, C_PAUSE_BG, C_WARN, 1f, 11f);
+                        u.bg(d.countdownBtn, C_PAUSE_BG, C_WARN, 1f, 8f);
                         setIconDrawable(d.countdownIcon, "play", C_WARN, 2.2f);
                         setTextColor(d.countdownText, C_WARN);
                     } else {
-                        u.bg(d.countdownBtn, C_BTN, C_BORDER_STRONG, 1f, 11f);
+                        u.bg(d.countdownBtn, C_INSET, C_BORDER_STRONG, 1f, 8f);
                         setIconDrawable(d.countdownIcon, "pause", C_MUTED, 2.2f);
                         setTextColor(d.countdownText, C_TEXT_2);
                     }
@@ -7725,146 +8276,209 @@ public class CarrotBridgeMain {
                 }
                 setTextIfChanged(d.countdownText, formatCountdownText(shownAtMs, timerPaused, autoCloseRemainingMs, now));
 
-                // Wireless status line (shared by the 무선 tile and the 무선 상태 diagnostics row)
-                String radioDetail = panel.radioSub;
-
                 if (statusTab) {
-                    // ---------- 상태: route guidance ----------
-                    boolean guiding = pkt.nTBTTurnType >= 0 || pkt.nGoPosDist > 0;
-                    setVisible(d.guideBlock, guiding);
-                    setVisible(d.emptyBlock, !guiding);
-                    setTextIfChanged(d.guideBadge, guiding ? "안내 중" : "대기");
-                    setTextColor(d.guideBadge, guiding ? C_ON_ACCENT : C_TEXT_2);
-                    u.bg(d.guideBadge, guiding ? C_ACCENT : C_TRACK, guiding ? C_ACCENT : C_TRACK, 0f, 11f);
-                    if (guiding) {
-                        String key = turnIconKey(pkt.nTBTTurnType);
-                        if (!key.equals(d.turnIconKey)) {
-                            setIconDrawable(d.turnIcon, key, C_ON_ACCENT, 2.6f);
-                            d.turnIconKey = key;
-                        }
-                        if (pkt.nTBTDist > 0) {
-                            setTextIfChanged(d.turnDist, fmtDistNum(pkt.nTBTDist));
-                            setTextIfChanged(d.turnUnit, fmtDistUnit(pkt.nTBTDist));
-                        } else {
-                            setTextIfChanged(d.turnDist, "-");
-                            setTextIfChanged(d.turnUnit, "");
-                        }
-                        setTextIfChanged(d.turnName, pkt.nTBTTurnType >= 0 ? describeTurnType(pkt.nTBTTurnType) : "경로 안내 중");
-                        setTextIfChanged(d.crossroad, cleanGuideText(pkt.szTBTMainText));
-                        int bg = st != null ? st.tbtBarGraph : -1;
-                        setBar(d.barFill, d.barRest, bg >= 0 ? bg : 0);
-                        if (pkt.nTBTDistNext > 0) {
-                            String nextLabel = pkt.nextTurnKnown ? describeTurnType(pkt.nTBTTurnTypeNext) : "다음 구간";
-                            setTextIfChanged(d.nextText, nextLabel + " · " + fmtDist(pkt.nTBTDistNext));
-                        } else {
-                            setTextIfChanged(d.nextText, "-");
-                        }
-                        if (pkt.nGoPosDist > 0) {
-                            String dest = String.format(Locale.US, "%.1f km", pkt.nGoPosDist / 1000.0);
-                            if (pkt.nGoPosTime > 0) dest += " · " + Math.max(1, pkt.nGoPosTime / 60) + "분";
-                            setTextIfChanged(d.destText, dest);
-                        } else {
-                            setTextIfChanged(d.destText, "-");
-                        }
+                    // ---------- 타일 홈: Hero Speed + Road-Sign Event Spotlight ----------
+                    String evKind = resolveEventKind(pkt);
+                    boolean active = !"idle".equals(evKind);
+                    int wantSignState = active ? 1 : 0;
+                    if (d.heroSignState != wantSignState) {
+                        u.bg(d.roadSign, C_WHITE, active ? C_SIGN_RED : C_SIGN_BLUE, 8f, 38f);
+                        d.heroSignState = wantSignState;
                     }
-
-                    // ---------- 상태: speed & enforcement ----------
-                    setTextIfChanged(d.limitText, String.valueOf(pkt.nRoadLimitSpeed));
-                    setTextIfChanged(d.roadTypeText, "제한속도 · " + (pkt.roadcate == 1 ? "고속도로" : "일반도로"));
+                    setTextIfChanged(d.roadSign, pkt.nRoadLimitSpeed > 0 ? String.valueOf(pkt.nRoadLimitSpeed) : "--");
+                    String roadTxt = (pkt.roadcate == 1 ? "고속도로" : "일반도로") + " · 순정 차속";
+                    setTextIfChanged(d.roadLabel, roadTxt);
                     setTextIfChanged(d.speedText, String.valueOf(Math.round(pkt.nPosSpeed)));
 
-                    boolean section = pkt.nSdiBlockType > 0 || pkt.uiSectionReleased;
-                    int camType = pkt.nSdiType >= 0 ? pkt.nSdiType : pkt.nSdiPlusType;
-                    int camLimit = pkt.nSdiType >= 0 ? pkt.nSdiSpeedLimit : pkt.nSdiPlusSpeedLimit;
-                    int camDist = pkt.nSdiType >= 0 ? pkt.nSdiDist : pkt.nSdiPlusDist;
-                    boolean camera = !section && camType >= 0;
-                    setVisible(d.secBlock, section);
-                    setVisible(d.camBlock, camera);
-                    setVisible(d.noEnfBlock, !section && !camera);
-                    if (section) {
-                        boolean secReleased = pkt.uiSectionReleased;
-                        setTextIfChanged(d.secTitle, secReleased ? "구간단속 · 탄력 해제" : "구간단속 중");
-                        setTextColor(d.secTitle, secReleased ? C_OK : C_TEXT);
-                        setTextIfChanged(d.secLimit, pkt.nSdiBlockSpeed > 0 ? pkt.nSdiBlockSpeed + " km/h" : "");
-                        if (pkt.nSdiBlockDist > 0) {
-                            setTextIfChanged(d.secRemain, fmtDistNum(pkt.nSdiBlockDist));
-                            setTextIfChanged(d.secRemainUnit, fmtDistUnit(pkt.nSdiBlockDist));
+                    // Simultaneous secondary event (e.g. camera primary + bump/school secondary)
+                    boolean hasSecBump = active && !"bump".equals(evKind) && pkt.nSdiPlusType == 22;
+                    boolean hasSecSchool = !hasSecBump && active && !"school".equals(evKind) && pkt.nSdiPlusType == 20;
+                    boolean showSec = hasSecBump || hasSecSchool;
+                    setVisible(d.evSecStrip, showSec);
+
+                    // Hero tile tint/border & pill & main event zone
+                    String pillKey = evKind + "#" + (pkt.uiSectionReleased ? "r" : "n") + "#" + pkt.nSdiType + "#" + (showSec ? "s" : "0");
+                    if (!pillKey.equals(d.heroEventKey)) {
+                        int bgCol = C_CARD, brdCol = C_BORDER, pillBg = 0xFF1E2A3B, pillFg = 0xFF7DD3FC;
+                        int titleCol = C_TEXT, badgeBg = C_WARN, barFillCol = C_WARN, barTrackCol = 0xFF3A2E1B;
+                        if ("fixed".equals(evKind)) {
+                            bgCol = 0xFF221818; brdCol = 0xFFEF4444; pillBg = 0xFFEF4444; pillFg = 0xFFFFFFFF;
+                            titleCol = 0xFFFEE2E2; badgeBg = 0xFFFCA5A5; barFillCol = 0xFFEF4444; barTrackCol = 0xFF3A2222;
+                        } else if ("mobile".equals(evKind)) {
+                            bgCol = 0xFF241B13; brdCol = 0xFFF97316; pillBg = 0xFFF97316; pillFg = 0xFF141517;
+                            titleCol = 0xFFFFEDD5; badgeBg = 0xFFFDBA74; barFillCol = 0xFFF97316; barTrackCol = 0xFF3B2B1E;
+                        } else if ("signal".equals(evKind)) {
+                            bgCol = 0xFF221B13; brdCol = 0xFFF59E0B; pillBg = 0xFFF59E0B; pillFg = 0xFF141517;
+                            titleCol = 0xFFFDE68A; badgeBg = 0xFFFDE68A; barFillCol = 0xFFF59E0B; barTrackCol = 0xFF3A2E1B;
+                        } else if ("bump".equals(evKind) || "school".equals(evKind)) {
+                            bgCol = 0xFF221D13; brdCol = C_BUMP_YELLOW_DARK; pillBg = C_BUMP_YELLOW; pillFg = 0xFF141517;
+                            titleCol = 0xFFFEF08A; badgeBg = C_BUMP_YELLOW; barFillCol = C_BUMP_YELLOW; barTrackCol = 0xFF3B311B;
+                        } else if ("section".equals(evKind)) {
+                            bgCol = 0xFF15211D; brdCol = 0xFF34D399;
+                            pillBg = pkt.uiSectionReleased ? 0xFF34D399 : 0xFF0E2F26;
+                            pillFg = pkt.uiSectionReleased ? 0xFF0B1612 : 0xFFA7F3D0;
+                            titleCol = 0xFFA7F3D0; badgeBg = 0xFF34D399; barFillCol = 0xFF34D399; barTrackCol = 0xFF24352F;
+                        }
+                        if (showSec) {
+                            pillBg = 0xFFDC2626;
+                            pillFg = 0xFFFFFFFF;
+                        }
+                        u.bg(d.heroTile, bgCol, brdCol, 2f, 22f);
+                        u.bg(d.eventPill, pillBg, pillBg, 0f, 14f);
+                        setTextColor(d.eventPill, pillFg);
+                        setTextColor(d.evTitle, titleCol);
+                        u.bg(d.evBadge, badgeBg, badgeBg, 0f, 5f);
+                        u.bg(d.evBarFill, barFillCol, barFillCol, 0f, 5f);
+                        try {
+                            Object track = d.evBarFill.getClass().getMethod("getParent").invoke(d.evBarFill);
+                            if (track != null) u.bg(track, barTrackCol, barTrackCol, 0f, 5f);
+                        } catch (Throwable ignored) {
+                        }
+                        setSignBitmap(d.evSignImg, evKind, u.dp(92f));
+                        d.heroEventKey = pillKey;
+                    }
+
+                    String pillTxt = showSec
+                            ? (describeEventPill(pkt, evKind).replace(" 단속", "") + (hasSecBump ? " + 방지턱" : " + 보호구역"))
+                            : describeEventPill(pkt, evKind);
+                    setTextIfChanged(d.eventPill, pillTxt);
+                    setVisible(d.evZoneIdle, !active);
+                    setVisible(d.evZoneActive, active);
+
+                    if (active) {
+                        boolean isSection = "section".equals(evKind);
+                        setVisible(d.evDistRow, !isSection);
+                        setVisible(d.evSecSectionStats, isSection);
+                        setVisible(d.evBadge, !isSection);
+                        setVisible(d.evSecLimit, isSection);
+                        if (isSection) {
+                            setTextIfChanged(d.evTitle, pkt.uiSectionReleased ? "구간단속 · 탄력 해제" : "구간단속 중");
+                            int effLimit = pkt.uiSectionEffectiveLimit > 0 ? pkt.uiSectionEffectiveLimit : pkt.nSdiBlockSpeed;
+                            String secLimitTxt = "";
+                            if (pkt.nSdiBlockSpeed > 0) {
+                                secLimitTxt = (effLimit > 0 && effLimit != pkt.nSdiBlockSpeed)
+                                        ? pkt.nSdiBlockSpeed + " (적용 " + effLimit + ")"
+                                        : pkt.nSdiBlockSpeed + " km/h";
+                            }
+                            setTextIfChanged(d.evSecLimit, secLimitTxt);
+                            if (pkt.nSdiBlockDist > 0) {
+                                setTextIfChanged(d.evSecRemain, fmtDistNum(pkt.nSdiBlockDist));
+                                setTextIfChanged(d.evSecRemainUnit, fmtDistUnit(pkt.nSdiBlockDist));
+                            } else {
+                                setTextIfChanged(d.evSecRemain, "-");
+                                setTextIfChanged(d.evSecRemainUnit, "");
+                            }
+                            int avg = pkt.nSdiBlockAverageSpeed;
+                            setTextIfChanged(d.evSecAvgLabel, (avg > 0 && pkt.uiSectionAvgEstimated) ? "평균 (추정)" : "평균 속도");
+                            setTextIfChanged(d.evSecAvg, avg > 0 ? String.valueOf(avg) : "-");
+                            setTextColor(d.evSecAvg, (avg > 0 && effLimit > 0 && avg > effLimit) ? C_WARN : C_OK);
+                            setBar(d.evBarFill, d.evBarRest, (avg > 0 && effLimit > 0) ? Math.min(100, avg * 100 / Math.max(1, effLimit)) : 0);
                         } else {
-                            setTextIfChanged(d.secRemain, "-");
-                            setTextIfChanged(d.secRemainUnit, "");
+                            int camType = pkt.nSdiType >= 0 ? pkt.nSdiType : pkt.nSdiPlusType;
+                            int camLimit = pkt.nSdiType >= 0 ? pkt.nSdiSpeedLimit : pkt.nSdiPlusSpeedLimit;
+                            int camDist = pkt.nSdiType >= 0 ? pkt.nSdiDist : pkt.nSdiPlusDist;
+                            boolean isBump = "bump".equals(evKind);
+                            boolean liveDist = !isBump || (st != null && st.bumpHadLiveDist);
+                            setTextIfChanged(d.evTitle, describeSdiType(camType) + (camLimit > 0 ? " · " + camLimit : ""));
+                            setTextIfChanged(d.evBadge, liveDist ? "실측" : "추정");
+                            setTextIfChanged(d.evMainNum, camDist >= 0 ? String.valueOf(camDist) : "-");
+                            setTextIfChanged(d.evMainUnit, isBump ? (liveDist ? "m 앞" : "m → 6m") : "m 앞");
+                            int overKph = (camLimit > 0 && pkt.nPosSpeed > camLimit + 0.5) ? (int) Math.round(pkt.nPosSpeed - camLimit) : 0;
+                            setTextIfChanged(d.evExcess, overKph > 0 ? ("초과 +" + overKph + " km/h") : "");
+                            int maxRef = isBump ? Math.max(40, bumpFallbackStartDistM) : 500;
+                            int barPct = camDist > 0 ? Math.max(8, Math.min(100, 100 - (camDist * 100 / maxRef))) : 100;
+                            setBar(d.evBarFill, d.evBarRest, barPct);
                         }
-                        int avg = pkt.nSdiBlockAverageSpeed;
-                        setTextIfChanged(d.secAvgLabel, (avg > 0 && pkt.uiSectionAvgEstimated) ? "구간 평균 (추정)" : "구간 평균");
-                        setTextIfChanged(d.secAvg, avg > 0 ? String.valueOf(avg) : "-");
-                        setTextColor(d.secAvg, (avg > 0 && pkt.nSdiBlockSpeed > 0 && avg > pkt.nSdiBlockSpeed) ? C_WARN : C_OK);
-                    } else if (camera) {
-                        String camKey = (camType == 22) ? "bump" : "camera";
-                        if (!camKey.equals(d.camIconKey)) {
-                            setIconDrawable(d.camIcon, camKey, C_WARN, 2f);
-                            d.camIconKey = camKey;
-                        }
-                        setTextIfChanged(d.camTitle, describeSdiType(camType));
-                        setTextIfChanged(d.camLimit, camLimit > 0 ? camLimit + " km/h" : "");
-                        setTextIfChanged(d.camDist, camDist >= 0 ? String.valueOf(camDist) : "-");
-                        setBar(d.camBarFill, d.camBarRest, camDist > 0 ? Math.min(100, camDist * 100 / 600) : 0);
                     }
 
-                    // ---------- 상태: connection tiles ----------
-                    int commaFg = TONES[commaTone][0];
-                    String cKey = "comma#" + commaTone;
-                    if (!cKey.equals(d.commaTileKey)) {
-                        setIconDrawable(d.commaTileIcon, "comma", commaFg, 2f);
-                        setTextColor(d.commaTileValue, commaFg);
-                        d.commaTileKey = cKey;
+                    if (showSec) {
+                        String secKind = hasSecBump ? "bump" : "school";
+                        if (!secKind.equals(d.secStripKey)) {
+                            setSignBitmap(d.evSecIcon, secKind, u.dp(30f));
+                            d.secStripKey = secKind;
+                        }
+                        int secDist = pkt.nSdiPlusDist;
+                        setTextIfChanged(d.evSecText, hasSecBump ? "동시 감지 · 과속방지턱 (추정)" : "동시 감지 · 어린이보호구역");
+                        setTextIfChanged(d.evSecDist, secDist > 0 ? (hasSecBump ? (secDist + "m → 6m") : (secDist + "m")) : "-");
                     }
-                    setTextIfChanged(d.commaTileValue, panel.commaValue);
-                    setTextIfChanged(d.commaTileSub, panel.commaSub);
 
+                    // Route footer line inside Hero
+                    boolean guiding = pkt.nTBTTurnType >= 0 || pkt.nGoPosDist > 0;
+                    if (guiding) {
+                        String turnLbl = pkt.nTBTTurnType >= 0 ? describeTurnType(pkt.nTBTTurnType) : "경로 안내 중";
+                        String distStr = pkt.nTBTDist > 0 ? (" " + fmtDist(pkt.nTBTDist)) : "";
+                        String cr = cleanGuideText(pkt.szTBTMainText);
+                        setTextIfChanged(d.heroRouteText, "안내 중 · " + turnLbl + distStr + (cr.isEmpty() ? "" : " · " + cr));
+                    } else {
+                        setTextIfChanged(d.heroRouteText, "경로 안내 없음 · 단속/방지턱 5Hz 전송");
+                    }
+                    String codeTxt = "nSdiType=" + pkt.nSdiType + (showSec ? "+" + pkt.nSdiPlusType : "")
+                            + (st != null && isSpeedBumpWarningCode(st.warningZone) ? " · wz=" + st.warningZone : "");
+                    setTextIfChanged(d.heroCodeText, codeTxt);
+
+                    // ---------- 타일 홈: Direct-Action Bento Tiles ----------
+                    setTextIfChanged(d.txVal, txOn ? "ON" : "OFF");
+                    setTextColor(d.txVal, txOn ? C_OK : C_MUTED);
+                    setTextIfChanged(d.txSub, !txOn ? "전송 중지" : (commaAlive ? commaIp : "콤마 탐색 중"));
+
+                    boolean secAvgOn = sectionAvgControlEnabled;
+                    setTextIfChanged(d.secVal, secAvgOn ? "ON" : "OFF");
+                    setTextColor(d.secVal, secAvgOn ? C_OK : C_MUTED);
+                    setTextIfChanged(d.secSub, "적용율 " + commaSafetyFactorPct + "%" + (commaSafetyFactorSynced ? " 연동" : ""));
+
+                    boolean bumpActiveNow = "bump".equals(evKind) || hasSecBump;
+                    int wantBumpHl = bumpActiveNow ? 1 : 0;
+                    if (d.bumpHighlightState != wantBumpHl) {
+                        u.bg(d.bumpTile, bumpActiveNow ? C_BUMP_ACTIVE_BG : C_BUMP_BG,
+                                bumpActiveNow ? C_BUMP_YELLOW_DARK : C_BUMP_BORDER, 1.5f, 20f);
+                        setTextColor(d.bumpTileBadge, bumpActiveNow ? 0xFFFDE047 : 0xFFA79578);
+                        d.bumpHighlightState = wantBumpHl;
+                    }
+                    setTextIfChanged(d.bumpTileBadge, bumpActiveNow ? "● 현재 적용 중" : "클수록 늦게 감속");
+                    setTextIfChanged(d.bumpDistVal, bumpFallbackStartDistM + "m");
+                    if (d.bumpPresetSelected != bumpFallbackStartDistM) {
+                        for (int i = 0; i < BUMP_PRESETS_M.length; i++) {
+                            boolean on = BUMP_PRESETS_M[i] == bumpFallbackStartDistM;
+                            u.bg(d.bumpPresetBtns[i], on ? C_ACCENT : 0xFF2C261D, on ? C_ACCENT : C_BUMP_BORDER, 1f, 6f);
+                            setTextColor(d.bumpPresetBtns[i], on ? C_ON_ACCENT : 0xFFC9B99F);
+                        }
+                        d.bumpPresetSelected = bumpFallbackStartDistM;
+                    }
+
+                    // ---------- 타일 홈: Right GPS & Wireless Summary ----------
                     int gpsFg = TONES[gpsTone][0];
-                    String gKey = "gps#" + gpsTone;
-                    if (!gKey.equals(d.gpsTileKey)) {
-                        setIconDrawable(d.gpsTileIcon, "satellite", gpsFg, 2f);
+                    String gKey = "g#" + gpsTone;
+                    if (!gKey.equals(d.gpsToneKey)) {
                         setTextColor(d.gpsTileValue, gpsFg);
                         u.bg(d.gpsMeterFill, gpsFg, gpsFg, 0f, 3f);
-                        d.gpsTileKey = gKey;
+                        d.gpsToneKey = gKey;
                     }
                     setTextIfChanged(d.gpsTileValue, panel.gpsValue);
                     setTextIfChanged(d.gpsTileSub, panel.gpsSub);
                     setBar(d.gpsMeterFill, d.gpsMeterRest, panel.gpsMeterPct);
 
-                    String rKey = radioIcon + "#" + radioTone;
-                    if (!rKey.equals(d.radioTileKey)) {
-                        int radioFg = TONES[radioTone][0];
-                        setIconDrawable(d.radioTileIcon, radioIcon, radioFg, 2f);
-                        setTextColor(d.radioTileValue, radioOn ? C_TEXT : C_FAINT);
-                        d.radioTileKey = rKey;
-                    }
+                    setTextIfChanged(d.radioTileLabel, "무선 · " + wlanIface);
                     setTextIfChanged(d.radioTileValue, panel.radioValue);
+                    setTextColor(d.radioTileValue, radioOn ? C_TEXT : C_FAINT);
                     setTextIfChanged(d.radioTileSub, panel.radioSub);
                 } else {
-                    // ---------- 설정: wireless & transmit ----------
+                    // ---------- 무선 · 도구 ----------
                     styleSegment(u, d.segAp, "ap".equals(bootMode));
                     styleSegment(u, d.segWifi, "wifi".equals(bootMode));
                     styleSegment(u, d.segOff, "off".equals(bootMode));
                     String desc;
                     if ("ap".equals(bootMode)) {
-                        desc = "부팅할 때 핫스팟을 켜고 계속 유지합니다. 콤마 기기가 이 핫스팟에 연결됩니다.";
+                        desc = "부팅할 때 핫스팟을 켜고 유지합니다. (WiFi와 동시 사용 불가)";
                     } else if ("wifi".equals(bootMode)) {
-                        desc = "부팅할 때 핫스팟을 끄고 WiFi에 연결합니다. 무선 CarPlay/Android Auto는 쓸 수 없습니다.";
+                        desc = "부팅할 때 WiFi에 연결합니다. (무선 CarPlay/AA 사용 불가)";
                     } else {
                         desc = "부팅할 때 핫스팟과 WiFi를 자동으로 켜지 않습니다.";
                     }
                     setTextIfChanged(d.modeDesc, desc);
-                    u.bg(d.txTrack, txOn ? C_OK : C_OFF, txOn ? C_OK : C_OFF, 0f, 15f);
-                    setLayoutGravity(d.txTrack, txOn ? G_RIGHT_CV : G_LEFT_CV);
-                    boolean secAvgOn = sectionAvgControlEnabled;
-                    u.bg(d.secAvgTrack, secAvgOn ? C_OK : C_OFF, secAvgOn ? C_OK : C_OFF, 0f, 15f);
-                    setLayoutGravity(d.secAvgTrack, secAvgOn ? G_RIGHT_CV : G_LEFT_CV);
                     setTextIfChanged(d.updateHint, versionText);
 
-                    // ---------- 설정: diagnostics ----------
                     setTextIfChanged(d.diagIp, ip.isEmpty() ? "연결 없음" : ip + " (" + wlanIface + (apMode ? " · AP)" : " · WiFi)"));
-                    setTextIfChanged(d.diagComma, !txOn ? "전송 꺼짐" : (commaAlive ? commaIp : "찾는 중"));
+                    setTextIfChanged(d.diagComma, !txOn ? "전송 꺼짐" : (commaAlive ? commaIp + " · 적용율 " + commaSafetyFactorPct + "%" : "찾는 중"));
                     setTextColor(d.diagComma, commaAlive ? C_TEXT : C_WARN);
                     String targets = latestTargetsStr == null ? "" : latestTargetsStr.replace("[", "").replace("]", "");
                     setTextIfChanged(d.diagTargets, targets.isEmpty() ? "-" : targets);
@@ -7884,11 +8498,12 @@ public class CarrotBridgeMain {
                     updateSystemResourceBadge(now);
                     setTextIfChanged(d.diagCpu, cachedCpuText);
                     setTextIfChanged(d.diagRam, cachedRamText);
+                    setTextIfChanged(d.diagBump, bumpFallbackStartDistM + "m (20~150m)");
                 }
 
-                // ---------- Status strip ----------
+                // ---------- Top-bar status message ----------
                 String msg = stripLeadingSymbols(actionBannerMsg);
-                if (msg.isEmpty() && !statusTab) msg = "설정은 바로 저장됩니다";
+                if (msg.isEmpty()) msg = statusTab ? "MAP 3회 · 열기/닫기" : "설정은 바로 저장됩니다";
                 setTextIfChanged(d.messageText, msg);
             } catch (Throwable t) {
                 Throwable cause = (t.getCause() != null) ? t.getCause() : t;
@@ -8014,6 +8629,25 @@ public class CarrotBridgeMain {
                     ? "구간단속 평균속도 탄력제어를 켰습니다"
                     : "구간단속 평균속도 탄력제어를 껐습니다";
             postToUi(REFRESH_TASK);
+        }
+
+        private static void setBumpFallbackDistFromUi(int targetM) {
+            int next = clampBumpFallbackStartDistM(targetM);
+            bumpFallbackStartDistM = next;
+            saveBumpFallbackDistConfig(installDir, next);
+            actionBannerMsg = "방지턱 감지 시 예상 거리: " + next + "m (클수록 감속 늦게 시작)";
+            postToUi(REFRESH_TASK);
+        }
+
+        private static void adjustBumpFallbackDistFromUi(int deltaM) {
+            int cur = bumpFallbackStartDistM;
+            int next = clampBumpFallbackStartDistM(cur + deltaM);
+            if (next == cur) {
+                actionBannerMsg = "방지턱 감지 시 예상 거리 범위: " + BUMP_FALLBACK_MIN_DIST_M + "m ~ " + BUMP_FALLBACK_MAX_DIST_M + "m";
+                postToUi(REFRESH_TASK);
+                return;
+            }
+            setBumpFallbackDistFromUi(next);
         }
 
         private static String updateSystemResourceBadge(long nowMs) {
@@ -9744,6 +10378,156 @@ public class CarrotBridgeMain {
                 || !usbStatusJson.contains("\"wlanIp\": \"10.100.10.101\"")
                 || !usbStatusJson.contains("\"radioValue\": \"USB WiFi\"")) {
             throw new AssertionError("Status JSON missing USB Wi-Fi fields: " + usbStatusJson);
+        }
+
+        // 11. Test Comma AutoNaviSpeedSafetyFactor sync & section effective limit (v1.3.10)
+        if (parseAutoNaviSpeedSafetyFactorPct("{\"ok\": true, \"values\": {\"AutoNaviSpeedSafetyFactor\": 105}}") != 105
+                || parseAutoNaviSpeedSafetyFactorPct("{\"ok\":true,\"values\":{\"AutoNaviSpeedSafetyFactor\":\"110\"}}") != 110
+                || parseAutoNaviSpeedSafetyFactorPct("{\"ok\":true,\"values\":{\"AutoNaviSpeedSafetyFactor\":105.0}}") != 105
+                || parseAutoNaviSpeedSafetyFactorPct("{\"ok\":true,\"values\":{\"AutoNaviSpeedSafetyFactor\":135}}") != 120
+                || parseAutoNaviSpeedSafetyFactorPct("{\"ok\":true,\"values\":{\"AutoNaviSpeedSafetyFactor\":70}}") != 80
+                || parseAutoNaviSpeedSafetyFactorPct("{\"ok\":true,\"values\":{\"AutoNaviSpeedSafetyFactor\":0}}") != -1
+                || parseAutoNaviSpeedSafetyFactorPct("{\"ok\": false, \"error\": \"missing\"}") != -1
+                || parseAutoNaviSpeedSafetyFactorPct("") != -1
+                || parseAutoNaviSpeedSafetyFactorPct(null) != -1) {
+            throw new AssertionError("parseAutoNaviSpeedSafetyFactorPct mismatch");
+        }
+        if (computeEffectiveSectionLimit(100, 100) != 100
+                || computeEffectiveSectionLimit(100, 105) != 105
+                || computeEffectiveSectionLimit(80, 105) != 84
+                || computeEffectiveSectionLimit(100, 200) != 120
+                || computeEffectiveSectionLimit(0, 105) != 0) {
+            throw new AssertionError("computeEffectiveSectionLimit mismatch");
+        }
+
+        setSectionAvgControlEnabled(true);
+        setCommaSafetyFactorPct(105, true);
+        NavState stSf = new NavState();
+        stSf.nRoadLimitSpeed = 100;
+        stSf.roadcate = 1;
+        stSf.rangeCamInfo = 1;
+        stSf.rangeCamSpdLimit = 100;
+        stSf.rangeCamDist = 2500;
+        stSf.rangeCamAvgMovingSpd = 103; // 103 > 105 - 3 -> locked
+        CarrotPacket pSfLocked = buildCarrotPacket(stSf, 400000L);
+        if (pSfLocked.nSdiType != 4 || pSfLocked.nSdiBlockType != 2 || pSfLocked.uiSectionReleased
+                || pSfLocked.nSdiSpeedLimit != 100 || pSfLocked.nSdiBlockSpeed != 100
+                || pSfLocked.uiSectionEffectiveLimit != 105) {
+            throw new AssertionError("SafetyFactor=105 avg=103 should remain locked without altering raw limit");
+        }
+        stSf.rangeCamAvgMovingSpd = 102; // <= 105 - 3 -> released
+        CarrotPacket pSfRel = buildCarrotPacket(stSf, 401000L);
+        if (pSfRel.nSdiType != 3 || pSfRel.nSdiBlockType != -1 || !pSfRel.uiSectionReleased
+                || pSfRel.nSdiSpeedLimit != 100 || pSfRel.nSdiBlockSpeed != 100
+                || pSfRel.uiSectionEffectiveLimit != 105) {
+            throw new AssertionError("SafetyFactor=105 avg=102 should release");
+        }
+        stSf.rangeCamAvgMovingSpd = 103; // hysteresis hold (< 105 - 1)
+        CarrotPacket pSfHold = buildCarrotPacket(stSf, 402000L);
+        if (pSfHold.nSdiType != 3 || pSfHold.nSdiBlockType != -1 || !pSfHold.uiSectionReleased) {
+            throw new AssertionError("SafetyFactor=105 avg=103 should hold release");
+        }
+        stSf.rangeCamAvgMovingSpd = 104; // >= 105 - 1 -> re-engage
+        CarrotPacket pSfReengage = buildCarrotPacket(stSf, 403000L);
+        if (pSfReengage.nSdiType != 4 || pSfReengage.nSdiBlockType != 2 || pSfReengage.uiSectionReleased) {
+            throw new AssertionError("SafetyFactor=105 avg=104 should re-engage flat limit");
+        }
+        String sfStatusJson = buildStatusJsonString(stSf, pkt.toJson(), new LinkedHashSet<String>(), pUsbSta);
+        if (!sfStatusJson.contains("\"commaSafetyFactorPct\": 105")
+                || !sfStatusJson.contains("\"commaSafetyFactorSynced\": true")) {
+            throw new AssertionError("Status JSON missing commaSafetyFactor fields: " + sfStatusJson);
+        }
+        setCommaSafetyFactorPct(SAFETY_FACTOR_DEFAULT_PCT, false);
+        setSectionAvgControlEnabled(false);
+
+        // 12. Speed bump fallback start distance config, clamping, countdown & status JSON
+        if (clampBumpFallbackStartDistM(5) != BUMP_FALLBACK_MIN_DIST_M
+                || clampBumpFallbackStartDistM(200) != BUMP_FALLBACK_MAX_DIST_M
+                || clampBumpFallbackStartDistM(75) != 75) {
+            throw new AssertionError("clampBumpFallbackStartDistM mismatch");
+        }
+        File testBumpDir = new File(System.getProperty("java.io.tmpdir"), "carrotbridge_bump_test_" + System.nanoTime());
+        try {
+            if (loadBumpFallbackDistConfig(testBumpDir.getAbsolutePath()) != BUMP_FALLBACK_DEFAULT_DIST_M) {
+                throw new AssertionError("Missing bump_fallback_dist.conf should default to " + BUMP_FALLBACK_DEFAULT_DIST_M);
+            }
+            saveBumpFallbackDistConfig(testBumpDir.getAbsolutePath(), 120);
+            if (loadBumpFallbackDistConfig(testBumpDir.getAbsolutePath()) != 120) {
+                throw new AssertionError("Saved bump_fallback_dist.conf round-trip failed");
+            }
+            writeBytesAtomic(new File(testBumpDir, "config/bump_fallback_dist.conf"), "999\n".getBytes(UTF8));
+            if (loadBumpFallbackDistConfig(testBumpDir.getAbsolutePath()) != BUMP_FALLBACK_MAX_DIST_M) {
+                throw new AssertionError("Out-of-range bump_fallback_dist.conf should clamp to max");
+            }
+            writeBytesAtomic(new File(testBumpDir, "config/bump_fallback_dist.conf"), "bad\n".getBytes(UTF8));
+            if (loadBumpFallbackDistConfig(testBumpDir.getAbsolutePath()) != BUMP_FALLBACK_DEFAULT_DIST_M) {
+                throw new AssertionError("Invalid bump_fallback_dist.conf should fall back to default");
+            }
+        } finally {
+            new File(testBumpDir, "config/bump_fallback_dist.conf").delete();
+            new File(testBumpDir, "config").delete();
+            testBumpDir.delete();
+        }
+        setBumpFallbackStartDistM(100);
+        NavState stBumpCfg = new NavState();
+        stBumpCfg.posSpeedKph = 36.0; // 10 m/s
+        parseLogcatLine("D/ClusterService(  788): NaviCluster.updateTBTTrapInfo() fixedSpeed: 0 mobileSpeed: 0 overSpeedAlarm: 3 redlineSpeed: 0 nonSpeed: 0 warningZone: 8 curveWarning: 0 mergeWarning: 0 tollGateCurrency: 0 tollGate: 0 displayTG: 0 barGraphLevel: 0 speedLimit: 0 busSpeed: 0 speedLimitType: 0 speedLimitUnit: 1 speedInfoType: 0 warningZone2: 0 warningZone3: 0 warningZone4: 0 displayCountry: 1cameraSafetyAlert59", stBumpCfg, null);
+        CarrotPacket bpCfg0 = buildCarrotPacket(stBumpCfg, tBump0);
+        CarrotPacket bpCfg1 = buildCarrotPacket(stBumpCfg, tBump0 + 1000L);
+        CarrotPacket bpCfgCap = buildCarrotPacket(stBumpCfg, tBump0 + 10000L); // dtSec capped at 2.0s -> -20m
+        if (bpCfg0.nSdiType != 22 || bpCfg0.nSdiDist != 100 || bpCfg0.nSdiPlusDist != 100
+                || bpCfg1.nSdiDist != 90 || bpCfgCap.nSdiDist != 70) {
+            throw new AssertionError("Configured 100m bump logcat mismatch: 0s=" + bpCfg0.nSdiDist + " 1s=" + bpCfg1.nSdiDist + " cap=" + bpCfgCap.nSdiDist);
+        }
+        NavState stBumpCfgStep = new NavState();
+        stBumpCfgStep.posSpeedKph = 36.0; // 10 m/s
+        stBumpCfgStep.warningZone = 8;
+        CarrotPacket bs0 = buildCarrotPacket(stBumpCfgStep, tBump0);
+        CarrotPacket bs1 = buildCarrotPacket(stBumpCfgStep, tBump0 + 1000L);
+        CarrotPacket bs2 = null;
+        for (int k = 2; k <= 10; k++) {
+            bs2 = buildCarrotPacket(stBumpCfgStep, tBump0 + k * 1000L);
+        }
+        if (bs0.nSdiType != 22 || bs0.nSdiDist != 100 || bs0.nSdiPlusDist != 100
+                || bs1.nSdiDist != 90 || bs2 == null || bs2.nSdiDist != BUMP_HOLD_DIST_M) {
+            throw new AssertionError("Configured 100m bump fallback countdown mismatch: 0s=" + bs0.nSdiDist + " 1s=" + bs1.nSdiDist + " 10s=" + (bs2 != null ? bs2.nSdiDist : -1));
+        }
+        NavState stBumpCfgLive = new NavState();
+        stBumpCfgLive.posSpeedKph = 36.0;
+        stBumpCfgLive.warningZone = 8;
+        stBumpCfgLive.camWarnDistM = 40;
+        CarrotPacket bsLive = buildCarrotPacket(stBumpCfgLive, tBump0);
+        if (bsLive.nSdiDist != 40 || bsLive.nSdiPlusDist != 40) {
+            throw new AssertionError("Live warn dist must override configured bump fallback dist: " + bsLive.toJson());
+        }
+        String bumpStatusJson = buildStatusJsonString(stBumpCfgStep, pkt.toJson(), new LinkedHashSet<String>(), pUsbSta);
+        if (!bumpStatusJson.contains("\"bumpFallbackStartDistM\": 100")) {
+            throw new AssertionError("Status JSON missing bumpFallbackStartDistM: " + bumpStatusJson);
+        }
+        setBumpFallbackStartDistM(BUMP_FALLBACK_DEFAULT_DIST_M);
+
+        // 13. Concept E dashboard event kind / blue-vs-red sign active classification tests
+        CarrotPacket pEvIdle = new CarrotPacket();
+        if (!"idle".equals(StatusDashboardOverlay.resolveEventKind(pEvIdle))
+                || StatusDashboardOverlay.isEventActive(pEvIdle)) {
+            throw new AssertionError("Idle packet should classify as idle (blue speed sign)");
+        }
+        int[] evTypes = new int[]{1, 75, 7, 0, 76, 22, 20};
+        String[] evExpected = new String[]{"fixed", "fixed", "mobile", "signal", "signal", "bump", "school"};
+        for (int i = 0; i < evTypes.length; i++) {
+            CarrotPacket pe = new CarrotPacket();
+            pe.nSdiType = evTypes[i];
+            String got = StatusDashboardOverlay.resolveEventKind(pe);
+            if (!evExpected[i].equals(got) || !StatusDashboardOverlay.isEventActive(pe)) {
+                throw new AssertionError("nSdiType=" + evTypes[i] + " expected " + evExpected[i] + " got " + got);
+            }
+        }
+        CarrotPacket pEvSec = new CarrotPacket();
+        pEvSec.nSdiBlockType = 2;
+        pEvSec.uiSectionReleased = true;
+        if (!"section".equals(StatusDashboardOverlay.resolveEventKind(pEvSec))
+                || !"구간단속 · 탄력 해제".equals(StatusDashboardOverlay.describeEventPill(pEvSec, "section"))) {
+            throw new AssertionError("Section smart-release pill classification failed");
         }
 
         System.out.println("SELF-TEST PASSED! Sample 7706 JSON:\n" + pkt.toJson());

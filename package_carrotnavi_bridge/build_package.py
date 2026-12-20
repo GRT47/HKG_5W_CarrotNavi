@@ -24,7 +24,7 @@ USB_ROOT_DIR = BUILD_DIR / "usb_root"
 OUTER_ZIP_PATH = REPO_ROOT / "HKG_5W_CarrotNavi_USB.zip"
 VERSION_JSON_PATH = REPO_ROOT / "version.json"
 
-BRIDGE_VERSION = "1.3.9"
+BRIDGE_VERSION = "1.3.10"
 GITHUB_OWNER = "GRT47"
 GITHUB_REPO = "HKG_5W_CarrotNavi"
 GITHUB_BRANCH = "main"
@@ -246,9 +246,17 @@ def build() -> None:
     )
 
     # 5. Convert app .class files to Dalvik DEX (--min-api 19 -> DEX 035; stubs stay classpath-only)
-    class_files = [str(p) for p in sorted(CLASSES_DIR.rglob("*.class"))]
+    # Bundle .class files into a jar first so d8.bat never hits Windows cmd.exe's 8191-char limit.
+    class_files = sorted(CLASSES_DIR.rglob("*.class"))
+    classes_jar = BUILD_DIR / "app_classes.jar"
+    with zipfile.ZipFile(classes_jar, "w", compression=zipfile.ZIP_STORED) as zf:
+        for p in class_files:
+            arcname = p.relative_to(CLASSES_DIR).as_posix()
+            zinfo = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
+            zinfo.compress_type = zipfile.ZIP_STORED
+            zf.writestr(zinfo, p.read_bytes())
     subprocess.run(
-        [d8, "--min-api", "19", "--no-desugaring", "--classpath", str(STUB_CLASSES_DIR), "--output", str(DEX_DIR), *class_files],
+        [d8, "--min-api", "19", "--no-desugaring", "--classpath", str(STUB_CLASSES_DIR), "--output", str(DEX_DIR), str(classes_jar)],
         check=True,
     )
 
