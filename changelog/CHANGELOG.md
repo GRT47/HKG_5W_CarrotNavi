@@ -4,6 +4,16 @@
 
 ---
 
+# 1.3.11 (2026-12-20)
+
+## :lady_beetle: 수정된 문제
+- **NEMESIS `v1.17.4` 호환성 수정 (`v1.16.9` 하위 호환 유지)**
+  - `NEMESIS.data`에서 스키마 버전(`version=1.1`)과 패키지 버전(`package-version=1.3.11`)을 분리하고 `type=application,service`, `os=any`, `models=any`를 명시해, `hmg_nemesis v1.17.4`에서 USB 신규 설치 시 `exit 24`로 차단되던 문제를 해결했습니다.
+  - `v1.16.9`에서도 동일 형식으로 정상 설치·동작하며, `build_package.py`에 `NEMESIS.data` 스키마/버전 자동 검증을 추가했습니다.
+  - *(참고: HMG-API 설치 차량은 `hmg_nemesis v1.17.4` 자체 정책상 HMG-API `1.1.0-rc.10` 이상이 필요합니다.)*
+
+---
+
 # 1.3.10 (2026-12-20) · HMG-API 패키지 1.2.2 포함
 
 ## :sparkles: 새 기능

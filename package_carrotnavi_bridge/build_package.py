@@ -24,7 +24,7 @@ USB_ROOT_DIR = BUILD_DIR / "usb_root"
 OUTER_ZIP_PATH = REPO_ROOT / "HKG_5W_CarrotNavi_USB.zip"
 VERSION_JSON_PATH = REPO_ROOT / "version.json"
 
-BRIDGE_VERSION = "1.3.10"
+BRIDGE_VERSION = "1.3.11"
 GITHUB_OWNER = "GRT47"
 GITHUB_REPO = "HKG_5W_CarrotNavi"
 GITHUB_BRANCH = "main"
@@ -185,6 +185,20 @@ def build() -> None:
     ]
     for rel in source_files:
         normalize_lf(BASE_DIR / rel)
+
+    # 1b. Verify NEMESIS.data separates descriptor schema version (<= 1.3) from package-version
+    nemesis_data = (BASE_DIR / "NEMESIS.data").read_text(encoding="utf-8")
+    m_schema = re.search(r"^version=([0-9.]+)$", nemesis_data, re.MULTILINE)
+    m_pkgver = re.search(r"^package-version=([0-9.]+)$", nemesis_data, re.MULTILINE)
+    if not m_schema or tuple(int(x) for x in m_schema.group(1).split(".")) > (1, 3):
+        raise RuntimeError(
+            f"NEMESIS.data version= must be schema version <= 1.3 (found {m_schema.group(1) if m_schema else 'missing'})"
+        )
+    if not m_pkgver or m_pkgver.group(1) != BRIDGE_VERSION:
+        raise RuntimeError(
+            f"NEMESIS.data package-version= must match BRIDGE_VERSION {BRIDGE_VERSION} "
+            f"(found {m_pkgver.group(1) if m_pkgver else 'missing'})"
+        )
 
     # 2. Generate version.json in repository root with SHA-256 hashes of updatable source files
     updatable_map = {

@@ -69,7 +69,7 @@ import javax.net.ssl.X509TrustManager;
  */
 public class CarrotBridgeMain {
 
-    public static final String BRIDGE_VERSION = "1.3.10";
+    public static final String BRIDGE_VERSION = "1.3.11";
     public static final long GPS_STALE_TIMEOUT_MS = 2500L;
     public static final int BUMP_HOLD_DIST_M = 6;
     public static final int BUMP_FALLBACK_DEFAULT_DIST_M = 40;
