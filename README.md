@@ -7,6 +7,8 @@
 ## 주요 기능
 
 1. **CarrotPilot `UDP 7706` 실시간 브릿지 (5Hz)**
+   - 순정 내비 로그는 실시간으로 처리하며, 클러스터 서비스는 안내 중 500ms, 대기 중 1,500ms 간격으로 조회합니다. 위치를 직접 읽은 지 1,500ms가 지나면 위치 서비스도 조회합니다. 두 서비스 모두 Binder로 덤프를 읽고, 호출 실패·응답 지연(200ms 초과)·출력 이상 시 해당 조회부터 기존 `dumpsys` 명령으로 자동 전환합니다. 60초 뒤부터 서비스별로 Binder를 다시 시도합니다.
+   - TurzxMonitor가 읽는 `/dev/hkg_tmp/carrotbridge_status.json`은 패널 상태가 바뀌거나 마지막 기록 후 2초가 지나면 갱신합니다. 아래 진단 로그 설정은 상태 파일과 UDP 200ms 전송 주기에 영향을 주지 않습니다.
    - **단속카메라·안전구간 (SDI 7대 항목)**:
      - 고정식 과속카메라 (`nSdiType = 1`), 신호·과속카메라 (`nSdiType = 0`), 이동식 카메라 (`nSdiType = 7`), 후면 번호판인식 카메라 (`nSdiType = 75/76`)
      - 구간단속 카메라 및 구간 내 차량 평균속도 (`nSdiType = 4`, `nSdiBlockType = 2`, `nSdiBlockDist`, `nSdiBlockSpeed`, `nSdiBlockAverageSpeed`)
@@ -41,7 +43,8 @@
 
 4. **USB / 로컬 TBT 정밀 덤프 (`scripts/tbt-dump.sh`)**
    - `am broadcast -a com.android.Eng.LogSetting --eia intArray 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0` 브로드캐스트로 `com.mnsoft.navi` 내부 `[Cluster]` 평문 TBT 로거 자동 활성화
-   - 경로안내 중 모든 TBT 이벤트와 `dumpsys` 스냅샷을 RAM 디스크(`/dev/hkg_tmp/hkg_tbt_dump/tbt_live_trace.log`, 512 KB 상한 + `.old` 로테이션)에 기록하며, USB 메모리(`/storage/usb0`) 장착 시 `/storage/usb0/HKG_TBT_Dump/`로 자동 복사
+   - 경로 안내 중 파싱에 쓰는 TBT 이벤트를 RAM 디스크(`/dev/hkg_tmp/hkg_tbt_dump/tbt_live_trace.log`, 512 KB 상한 + `.old` 로테이션)에 기록합니다. 기본 모드는 최근 64개 기록 중 10초 이내의 중복 행을 생략하고, 변경된 클러스터 스냅샷과 송신 패킷 예시는 각각 최대 10초에 한 번 기록합니다. USB 메모리(`/storage/usb0`)를 장착하면 `/storage/usb0/HKG_TBT_Dump/`로 자동 복사합니다.
+   - 정밀 진단에 기존 상세 기록이 필요하면 헤드유닛에 빈 파일 `/dev/hkg_tmp/carrotbridge_trace_full`을 만듭니다. 다음 서비스 조회부터 적용되며 파일을 삭제하거나 재부팅하면 기본 모드로 돌아갑니다. 대시보드의 `TBT 정밀 덤프`와 USB 자동 수집은 두 모드 모두에서 동작합니다.
    - 대시보드 `TBT 정밀 덤프` 버튼 또는 USB 장착 시 함께 수집되는 파일:
      - 내비·클러스터: `dumpsys_cluster_latest.txt`, `logcat_navi_recent.txt`, `dumpsys_navi_broadcasts.txt`(`DestinationInfo`/`Route_Guide_Status`/`GuidStatus`), `dumpsys_location.txt`
      - 무선 모드 진단: `wireless_state.txt`(무선 모드 설정 파일, STA/AP 상태, 관련 시스템 속성, `hostapd`/`wpa_supplicant`/`dnsmasq` 프로세스), `logcat_wifi_recent.txt`(`WifiService`/`WifiStateMachine`/`WifiSettings`/`CarrotBridge`)

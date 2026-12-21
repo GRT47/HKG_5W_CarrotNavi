@@ -152,7 +152,9 @@ disable_hotspot() {
 is_wifi_auto() {
     [ "$(getprop persist.sys.hotspot.auto)" = "0" ] || return 1
     [ -f "$WIFI_CONF" ] || return 1
-    case "$(cat "$WIFI_CONF" 2>/dev/null)" in
+    wifi_conf_value=""
+    IFS= read -r wifi_conf_value 2>/dev/null < "$WIFI_CONF"
+    case "$wifi_conf_value" in
         *1*) return 0 ;;
     esac
     return 1
@@ -232,7 +234,8 @@ WIFI_CONF="$INSTALL_DIR/config/wifi_auto.conf"
 # Created by the dashboard "WiFi(Client) 설정" button to pause auto-hotspot maintenance until the next boot
 rm -f "$HOTSPOT_PAUSE_FILE" "/data/local/tmp/carrotbridge_hotspot_pause" 2>/dev/null
 if [ -f "$HOTSPOT_CONF" ]; then
-    raw_conf="$(cat "$HOTSPOT_CONF" 2>/dev/null)"
+    raw_conf=""
+    IFS= read -r raw_conf 2>/dev/null < "$HOTSPOT_CONF"
     case "$raw_conf" in
         *0*) setprop persist.sys.hotspot.auto 0 ;;
         *1*) setprop persist.sys.hotspot.auto 1 ;;
@@ -288,21 +291,22 @@ while true; do
     LOOP_COUNT=$((LOOP_COUNT + 1))
 
     # 1. Auto-Hotspot maintenance (respects dashboard checkbox config/hotspot_auto.conf and persist.sys.hotspot.auto)
+    auto_mode="$(getprop persist.sys.hotspot.auto)"
     if [ -f "$HOTSPOT_CONF" ]; then
-        raw_conf="$(cat "$HOTSPOT_CONF" 2>/dev/null)"
+        # These files contain a single 0/1. Use the shell builtin on the 5-second path.
+        raw_conf=""
+        IFS= read -r raw_conf 2>/dev/null < "$HOTSPOT_CONF"
         conf_val=""
         case "$raw_conf" in
             *0*) conf_val="0" ;;
             *1*) conf_val="1" ;;
         esac
-        if [ -n "$conf_val" ] && [ "$(getprop persist.sys.hotspot.auto)" != "$conf_val" ]; then
+        if [ -n "$conf_val" ] && [ "$auto_mode" != "$conf_val" ]; then
             setprop persist.sys.hotspot.auto "$conf_val"
+            auto_mode="$(getprop persist.sys.hotspot.auto)"
         fi
-    fi
-    auto_mode="$(getprop persist.sys.hotspot.auto)"
-    sub_prop="$(getprop wifi.hotspot.subscription)"
-
-    if [ ! -f "$HOTSPOT_CONF" ]; then
+    else
+        sub_prop="$(getprop wifi.hotspot.subscription)"
         if [ "$auto_mode" != "0" ] && [ "$sub_prop" = "false" ]; then
             log_info "Hotspot Activation turned OFF in WiFi Test -> disabling auto-hotspot"
             setprop persist.sys.hotspot.auto 0

@@ -60,8 +60,7 @@ import javax.net.ssl.X509TrustManager;
  * 2. Full 7-item Speed Camera & Safety Zone (SDI) + Turn-By-Turn (TBT v1) mapping to CarrotPilot's
  *    UDP 7706 JSON schema (CarrotServ.update).
  * 3. Automatic discovery of CarrotPilot via UDP 7705 broadcast listener + /proc/net/arp scan on wlan0.
- * 4. Automatic live TBT trace logging (/dev/hkg_tmp/hkg_tbt_dump/tbt_live_trace.log) whenever route
- *    guidance is active, enabling precision TBT reverse engineering via USB or local dump.
+ * 4. Filtered TBT trace during guidance, with optional full tracing for USB or local diagnostics.
  * 5. Android 4.4.2 GitHub Auto-Updater with custom UDP DNS (8.8.8.8 / 1.1.1.1 to bypass rmnet1 private DNS),
  *    explicit TLSv1.2 + SNI via conscrypt.odex, HTTP redirect support, and SHA-256 verification.
  * 6. MAP Button 3-Press Status Dashboard Overlay (ivi_mode_broadcast KEYCODE_SHORTCUT_MAP / MAP_SHORTCUT
@@ -108,6 +107,7 @@ public class CarrotBridgeMain {
     public static final String PANEL_TMP_ZIP_PATH = RAM_TMP_DIR + "/carrotbridge_panel_ota.zip";
     public static final String PROCESS_ARGV0 = "com.hkg.carrotbridge";
     static final long TRACE_MAX_BYTES = 512L * 1024L; // 512 KB cap (+ 1 .old generation) in /dev/hkg_tmp
+    private static final long TRACE_SAMPLE_MS = 10000L;
     private static final String HMGAPI_DAEMON_BIN = "/system/bin/hmgapid";
     private static final String HMGAPI_PANEL_MOD_ID = "carrotbridge-panel";
     private static final String HMGAPI_PANEL_MOD_JSON = "/data/hmgapi/mods/carrotbridge-panel/mod.json";
@@ -251,6 +251,25 @@ public class CarrotBridgeMain {
 
         public int carrotIndex = 0;
         public long lastUpdateMs = System.currentTimeMillis();
+
+        private volatile long lastMnsoftLogMs;
+        private volatile boolean fullTrace;
+        private final LinkedHashMap<String, Long> recentTraceLines = new LinkedHashMap<String, Long>();
+
+        // Only filter diagnostic writes. Repeated input must still refresh live values and timestamps.
+        private synchronized boolean shouldTraceLog(String line, long nowMs) {
+            if (fullTrace) return true;
+            if (!isGuidanceActive() && !line.contains("GuidStatus") && !line.contains("Route_Guide_Status")) {
+                return false;
+            }
+            Long last = recentTraceLines.get(line);
+            if (last != null && nowMs >= last && nowMs - last < TRACE_SAMPLE_MS) return false;
+            if (last == null && recentTraceLines.size() >= 64) {
+                recentTraceLines.remove(recentTraceLines.keySet().iterator().next());
+            }
+            recentTraceLines.put(line, nowMs);
+            return true;
+        }
 
         public synchronized void clearDestinationLocked() {
             destLat = 0.0;
@@ -792,12 +811,13 @@ public class CarrotBridgeMain {
             }
             // 14. I/Java_Layer: [Cluster] plain-text logs from com.mnsoft.navi (enabled via Eng.LogSetting)
             else if (line.contains("[Cluster]") || line.contains("[IL TBT") || line.contains("[TP ")) {
-                interestingForTrace = true;
-                parseMnsoftClusterLogLocked(line, st, nowMs);
+                boolean parsed = parseMnsoftClusterLogLocked(line, st, nowMs);
+                if (parsed) st.lastMnsoftLogMs = nowMs;
+                interestingForTrace = parsed || st.fullTrace;
             }
         }
 
-        if (interestingForTrace && traceFile != null) {
+        if (interestingForTrace && traceFile != null && st.shouldTraceLog(line, nowMs)) {
             appendTraceLine(traceFile, "LOG: " + line);
         }
     }
@@ -1215,6 +1235,7 @@ public class CarrotBridgeMain {
     private static final Pattern DumpsysEtPattern = Pattern.compile("\\bet=([^\\s\\]]+)");
     private static volatile Object registeredGpsStatusBinder = null;
     private static volatile long lastGpsStatusRegAttemptMs = 0L;
+    private static long lastGpsStatusWarningMs;
 
     /** Returns 0 = waiting/stale, 1 = DR / tunnel DR active, 2 = satellite fix (2D/3D). */
     public static int getGpsStatusState(NavState st, long nowMs) {
@@ -1727,6 +1748,7 @@ public class CarrotBridgeMain {
             Method addMethod = ilm.getClass().getMethod("addGpsStatusListener", iGpsCls, String.class);
             GpsStatusBinder listener = new GpsStatusBinder(st, traceFile);
             String[] pkgs = new String[]{"root", "android", "com.android.shell"};
+            Throwable failure = null;
             for (String pkg : pkgs) {
                 try {
                     Object ok = addMethod.invoke(ilm, listener, pkg);
@@ -1739,13 +1761,20 @@ public class CarrotBridgeMain {
                         return;
                     }
                 } catch (Throwable t) {
-                    Throwable cause = t.getCause() != null ? t.getCause() : t;
-                    System.out.println("[CarrotBridge] addGpsStatusListener(" + pkg + ") failed: " + cause);
+                    failure = t;
                 }
             }
+            if (failure != null) warnGpsStatusFailure(now, failure);
         } catch (Throwable t) {
+            warnGpsStatusFailure(now, t);
+        }
+    }
+
+    private static void warnGpsStatusFailure(long now, Throwable t) {
+        if (now < lastGpsStatusWarningMs || now - lastGpsStatusWarningMs >= 60000L) {
+            lastGpsStatusWarningMs = now;
             Throwable cause = t.getCause() != null ? t.getCause() : t;
-            System.out.println("[CarrotBridge] IGpsStatusListener init error: " + cause);
+            System.out.println("[CarrotBridge] IGpsStatusListener registration failed: " + cause);
         }
     }
 
@@ -1879,7 +1908,7 @@ public class CarrotBridgeMain {
         }
     }
 
-    private static void parseMnsoftClusterLogLocked(String line, NavState st, long nowMs) {
+    private static boolean parseMnsoftClusterLogLocked(String line, NavState st, long nowMs) {
         if (line.contains("[IL TBT Info - 0x4E] DisplayType =")) {
             String val = substringAfter(line, "DisplayType =").trim();
             applyDisplayTypeStringLocked(st, val);
@@ -2001,7 +2030,10 @@ public class CarrotBridgeMain {
             String val = substringAfter(line, "SpeedRedLight =").trim();
             st.redlineSpeed = (val.contains("None") || val.contains("Invalid")) ? 0 : normalizeTrapSpeed(parseIntSafe(val, 0));
             if (st.redlineSpeed > 0) refreshRoadLimitLocked(st);
+        } else {
+            return false;
         }
+        return true;
     }
 
     private static void updatePopupDistLocked(NavState st) {
@@ -3275,20 +3307,25 @@ public class CarrotBridgeMain {
         }
     }
 
+    static String readLines(InputStream input, int maxLines) throws IOException {
+        BufferedReader br = new BufferedReader(new InputStreamReader(input, UTF8));
+        StringBuilder sb = new StringBuilder();
+        String line;
+        int count = 0;
+        while ((line = br.readLine()) != null) {
+            sb.append(line).append('\n');
+            if (maxLines > 0 && ++count >= maxLines) break;
+        }
+        return sb.toString();
+    }
+
     public static String execCommandCapture(String[] cmd, int maxLines) {
         Process proc = null;
         try {
             proc = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-            BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), UTF8));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            int count = 0;
-            while ((line = br.readLine()) != null) {
-                sb.append(line).append('\n');
-                count++;
-                if (maxLines > 0 && count >= maxLines) break;
+            try (InputStream input = proc.getInputStream()) {
+                return readLines(input, maxLines);
             }
-            return sb.toString();
         } catch (Exception e) {
             return "";
         } finally {
@@ -3374,6 +3411,15 @@ public class CarrotBridgeMain {
         }, 10);
     }
 
+    private static boolean needsClusterWake(long now, long lastWake, long lastMnsoftLog) {
+        return (now < lastWake || now - lastWake > 60000L)
+                && (lastMnsoftLog == 0L || now < lastMnsoftLog || now - lastMnsoftLog > 5000L);
+    }
+
+    private static boolean traceSampleDue(boolean fullTrace, long now, long last) {
+        return fullTrace || last == 0L || now < last || now - last >= TRACE_SAMPLE_MS;
+    }
+
     // =========================================================================
     // DAEMON MODE: 7705 DISCOVERY + LOGCAT + DUMPSYS + 7706 5HZ TRANSMITTER
     // =========================================================================
@@ -3390,7 +3436,8 @@ public class CarrotBridgeMain {
     private static volatile String commaSafetyFactorSourceIp = "";
     private static volatile CarrotPacket latestSentPacket = null;
     private static volatile String latestTargetsStr = "[]";
-    private static volatile Set<String> latestArpPeers = Collections.emptySet();
+    private static volatile WlanSnapshot latestNetwork = new WlanSnapshot(0L, Collections.<WlanNetInfo>emptyList(), null);
+    private static volatile boolean udp7705Bound;
     private static volatile int latestRoutePointsCount = 0;
     private static volatile List<double[]> latestRoutePolyline = Collections.emptyList();
     private static volatile String latestRouteStatus = "idle";
@@ -3699,6 +3746,8 @@ public class CarrotBridgeMain {
         final File dumpDir = new File(DUMP_DIR_PATH);
         if (!dumpDir.exists()) dumpDir.mkdirs();
         final File traceFile = new File(dumpDir, "tbt_live_trace.log");
+        final File fullTraceFlag = new File(RAM_TMP_DIR, "carrotbridge_trace_full");
+        navState.fullTrace = fullTraceFlag.isFile();
         final File statusFile = new File(STATUS_FILE_PATH);
         final File showUiTriggerFile = new File(SHOW_UI_TRIGGER_PATH);
         final File checkUpdateTriggerFile = new File(CHECK_UPDATE_TRIGGER_PATH);
@@ -3731,8 +3780,10 @@ public class CarrotBridgeMain {
                         sock = new DatagramSocket(null);
                         sock.setReuseAddress(true);
                         sock.bind(new InetSocketAddress("0.0.0.0", CARROT_BROADCAST_PORT));
+                        udp7705Bound = true;
+                        DatagramPacket pkt = new DatagramPacket(buf, buf.length);
                         while (true) {
-                            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                            pkt.setLength(buf.length);
                             sock.receive(pkt);
                             if (!commaTxEnabled) {
                                 discoveredCarrotIp = "";
@@ -3741,7 +3792,10 @@ public class CarrotBridgeMain {
                             }
                             String msg = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), UTF8);
                             String senderIp = pkt.getAddress().getHostAddress();
-                            List<WlanNetInfo> wlans = readAllWlanNetInfos();
+                            // Revalidate new senders immediately, even during a network change.
+                            WlanSnapshot network = latestNetwork;
+                            List<WlanNetInfo> wlans = senderIp.equals(discoveredCarrotIp)
+                                    && network.fresh(System.currentTimeMillis()) ? network.wlans : readAllWlanNetInfos();
                             if (isValidRemotePeerIp(senderIp, wlans)) {
                                 discoveredCarrotIp = senderIp;
                                 discoveredCarrotTimeMs = System.currentTimeMillis();
@@ -3754,11 +3808,12 @@ public class CarrotBridgeMain {
                                 }
                             }
                         }
-                    } catch (Exception e) {
-                        try { Thread.sleep(2000L); } catch (InterruptedException ignored) {}
+                    } catch (Exception ignored) {
                     } finally {
+                        udp7705Bound = false;
                         if (sock != null) try { sock.close(); } catch (Exception ignored) {}
                     }
+                    try { Thread.sleep(2000L); } catch (InterruptedException ignored) {}
                 }
             }
         }, "Carrot7705Listener");
@@ -3791,13 +3846,18 @@ public class CarrotBridgeMain {
                                     triggerBackgroundAutoUpdate(installDir, 8000L, false);
                                 }
                             }
-                            parseLogcatLine(line, navState, traceFile);
+                            // Power and key events are consumed above. They carry no cluster navigation fields.
+                            if (!line.startsWith("MicomPowerService(", 2) && !line.startsWith("ModeKeyDispatcher(", 2)) {
+                                parseLogcatLine(line, navState, traceFile, nowMs);
+                            }
                         }
-                    } catch (Exception e) {
-                        try { Thread.sleep(1000L); } catch (InterruptedException ignored) {}
+                        if (System.currentTimeMillis() - streamStartMs >= 1000L) continue;
+                    } catch (Exception ignored) {
                     } finally {
                         if (proc != null) try { proc.destroy(); } catch (Exception ignored) {}
                     }
+                    // A failed logcat can exit with EOF instead of throwing. Avoid a respawn loop.
+                    try { Thread.sleep(1000L); } catch (InterruptedException ignored) {}
                 }
             }
         }, "LogcatReader");
@@ -3828,39 +3888,47 @@ public class CarrotBridgeMain {
                                 StatusDashboardOverlay.toggle();
                             }
                         }
-                    } catch (Exception e) {
-                        try { Thread.sleep(1500L); } catch (InterruptedException ignored) {}
+                        if (System.currentTimeMillis() - streamStartMs >= 1500L) continue;
+                    } catch (Exception ignored) {
                     } finally {
                         if (proc != null) try { proc.destroy(); } catch (Exception ignored) {}
                     }
+                    try { Thread.sleep(1500L); } catch (InterruptedException ignored) {}
                 }
             }
         }, "MapButtonEventsReader");
         eventsLogcatThread.setDaemon(true);
         eventsLogcatThread.start();
 
-        // 3. Thread: Poll dumpsys activity service com.hkmc.micom.ClusterService
+        // 3. Poll the same service dumps via Binder or the original dumpsys commands.
         Thread dumpsysThread = new Thread(new Runnable() {
             @Override
             public void run() {
+                ServiceDumpReader cluster = new ServiceDumpReader(ServiceDumpReader.CLUSTER, 150);
+                ServiceDumpReader location = new ServiceDumpReader(ServiceDumpReader.LOCATION, 120);
                 long lastEngWakeMs = System.currentTimeMillis();
+                long lastDumpTraceMs = 0L;
                 String lastSavedDump = "";
                 while (true) {
                     try {
                         long now = System.currentTimeMillis();
-                        if (now - lastEngWakeMs > 60000L) {
+                        navState.fullTrace = fullTraceFlag.isFile();
+                        if (needsClusterWake(now, lastEngWakeMs, navState.lastMnsoftLogMs)) {
                             enableMnsoftClusterLogging();
                             lastEngWakeMs = now;
                         }
-                        String out = execCommandCapture(new String[]{
-                                "/system/bin/dumpsys", "com.hkmc.micom.cluster"
-                        }, 150);
+                        String out = cluster.read(now);
                         if (!out.isEmpty()) {
                             parseDumpsysCluster(out, navState);
                             boolean guiding = navState.isGuidanceActive();
-                            if (guiding && !out.equals(lastSavedDump)) {
+                            if (guiding && traceSampleDue(navState.fullTrace, now, lastDumpTraceMs)
+                                    && !out.equals(lastSavedDump)) {
                                 lastSavedDump = out;
+                                lastDumpTraceMs = now;
                                 appendTraceLine(traceFile, "DUMPSYS_SNAPSHOT:\n" + out);
+                            } else if (!guiding) {
+                                lastSavedDump = "";
+                                lastDumpTraceMs = 0L;
                             }
                         }
                         pollNaviStickyBroadcasts(navState, traceFile);
@@ -3869,9 +3937,7 @@ public class CarrotBridgeMain {
                             locDirectAgeMs = now - navState.lastDirectLocMs;
                         }
                         if (locDirectAgeMs > 1500L) {
-                            String locOut = execCommandCapture(new String[]{
-                                    "/system/bin/dumpsys", "location"
-                            }, 120);
+                            String locOut = location.read(now);
                             if (!locOut.isEmpty()) {
                                 parseDumpsysLocation(locOut, navState, readSystemElapsedNs(), now, traceFile);
                             }
@@ -3953,11 +4019,9 @@ public class CarrotBridgeMain {
         // 4. Main Loop: Send UDP 7706 packets at 5Hz (every 200ms)
         DatagramSocket txSock = new DatagramSocket();
         txSock.setBroadcast(true);
-        List<WlanNetInfo> wlanInfos = readAllWlanNetInfos();
-        Set<String> arpPeers = new LinkedHashSet<String>();
-        long lastArpScanMs = 0L;
         long lastLocationPollMs = 0L;
         long lastStatusWriteMs = 0L;
+        long lastTxTraceMs = 0L;
         long lastPanelCheckMs = 0L;
         long lastPanelBroadcastMs = 0L;
         String lastPanelSig = "";
@@ -3982,12 +4046,13 @@ public class CarrotBridgeMain {
                 pollAndroidLocationManager(navState, traceFile);
             }
 
-            if (now - lastArpScanMs > 2500L) {
-                wlanInfos = readAllWlanNetInfos();
-                arpPeers = scanWlanArpPeers(wlanInfos);
-                latestArpPeers = arpPeers;
-                lastArpScanMs = now;
+            WlanSnapshot network = latestNetwork;
+            if (network.scanMs == 0L || now < network.scanMs || now - network.scanMs > 2500L) {
+                network = collectWlanSnapshot(now);
+                latestNetwork = network;
             }
+            List<WlanNetInfo> wlanInfos = network.wlans;
+            Set<String> arpPeers = network.peers;
 
             CarrotPacket pkt = buildCarrotPacket(navState);
             latestSentPacket = pkt;
@@ -4030,13 +4095,15 @@ public class CarrotBridgeMain {
             boolean statusNeedDisk = (now - lastStatusWriteMs > 2000L);
             if (statusNeedDisk || (now - lastPanelCheckMs >= 1000L)) {
                 lastPanelCheckMs = now;
-                PanelSnapshot panelSnap = buildPanelSnapshot(navState, installDir, arpPeers.size(), now);
+                PanelSnapshot panelSnap = buildPanelSnapshot(navState, installDir, network, now);
                 String sig = panelSnap.signature();
                 boolean changed = !sig.equals(lastPanelSig);
                 if (statusNeedDisk || changed) {
                     lastStatusWriteMs = now;
                     writeStatusFile(statusFile, navState, json, targets, panelSnap);
-                    if (statusNeedDisk && navState.isGuidanceActive()) {
+                    if (statusNeedDisk && traceSampleDue(navState.fullTrace, now, lastTxTraceMs)
+                            && navState.isGuidanceActive()) {
+                        lastTxTraceMs = now;
                         appendTraceLine(traceFile, "TX7706: " + json);
                     }
                 }
@@ -4241,18 +4308,34 @@ public class CarrotBridgeMain {
         return selectPrimaryWlanNetInfo(readAllWlanNetInfos(), preferredPeerIp);
     }
 
-    private static Set<String> scanWlanArpPeers() {
-        return scanWlanArpPeers(readAllWlanNetInfos());
+    // Published as one unit by the transmitter. No other thread mutates the interface or peer lists.
+    static final class WlanSnapshot {
+        final long scanMs;
+        final List<WlanNetInfo> wlans;
+        final Set<String> peers;
+        final boolean scanOk;
+
+        WlanSnapshot(long scanMs, List<WlanNetInfo> wlans, Set<String> peers) {
+            this.scanMs = scanMs;
+            this.wlans = Collections.unmodifiableList(wlans);
+            this.peers = peers == null ? Collections.<String>emptySet() : Collections.unmodifiableSet(peers);
+            scanOk = peers != null && !wlans.isEmpty();
+        }
+
+        boolean fresh(long nowMs) {
+            return scanOk && nowMs >= scanMs && nowMs - scanMs < 3500L;
+        }
     }
 
-    private static Set<String> scanWlanArpPeers(WlanNetInfo wlan) {
-        if (wlan == null) return scanWlanArpPeers(Collections.<WlanNetInfo>emptyList());
-        return scanWlanArpPeers(Collections.singletonList(wlan));
+    private static WlanSnapshot collectWlanSnapshot(long nowMs) {
+        List<WlanNetInfo> wlans = readAllWlanNetInfos();
+        return new WlanSnapshot(nowMs, wlans, scanWlanArpPeers(wlans));
     }
 
     static Set<String> parseWlanArpPeers(List<String> arpLines, List<WlanNetInfo> wlans) {
         Set<String> peers = new LinkedHashSet<String>();
-        if (arpLines == null || arpLines.isEmpty()) return peers;
+        if (arpLines == null || arpLines.isEmpty()) return null;
+        boolean complete = arpLines.get(0) != null && arpLines.get(0).startsWith("IP address");
         for (String line : arpLines) {
             if (line == null || line.startsWith("IP address")) continue;
             String[] parts = line.trim().split("\\s+");
@@ -4264,14 +4347,16 @@ public class CarrotBridgeMain {
                         && isValidRemotePeerIp(ip, wlans)) {
                     peers.add(ip);
                 }
+            } else {
+                complete = false;
             }
         }
-        return peers;
+        // Preserve usable peers on a nonstandard table, but never report a failed scan as empty.
+        return complete || !peers.isEmpty() ? peers : null;
     }
 
     private static Set<String> scanWlanArpPeers(List<WlanNetInfo> wlans) {
         File arp = new File("/proc/net/arp");
-        if (!arp.exists()) return new LinkedHashSet<String>();
         List<String> lines = new ArrayList<String>();
         BufferedReader br = null;
         try {
@@ -4281,6 +4366,7 @@ public class CarrotBridgeMain {
                 lines.add(line);
             }
         } catch (Exception ignored) {
+            return null;
         } finally {
             if (br != null) try { br.close(); } catch (Exception ignored) {}
         }
@@ -4320,7 +4406,16 @@ public class CarrotBridgeMain {
     }
 
     public static PanelSnapshot buildPanelSnapshot(NavState st, String installDir, int arpPeerCount, long nowMs) {
-        WlanNetInfo primaryWlan = readWlanNetInfo(discoveredCarrotIp);
+        return buildPanelSnapshot(st, installDir, arpPeerCount, nowMs, readWlanNetInfo(discoveredCarrotIp));
+    }
+
+    private static PanelSnapshot buildPanelSnapshot(NavState st, String installDir, WlanSnapshot network, long nowMs) {
+        return buildPanelSnapshot(st, installDir, network.peers.size(), nowMs,
+                selectPrimaryWlanNetInfo(network.wlans, discoveredCarrotIp));
+    }
+
+    private static PanelSnapshot buildPanelSnapshot(NavState st, String installDir, int arpPeerCount,
+                                                    long nowMs, WlanNetInfo primaryWlan) {
         String ip = primaryWlan.localIp;
         boolean apMode = StatusDashboardOverlay.isSoftApMode(primaryWlan);
         String bootMode = StatusDashboardOverlay.currentBootWirelessMode(installDir);
@@ -4350,7 +4445,7 @@ public class CarrotBridgeMain {
         String iface = (wlanIfaceRaw == null || wlanIfaceRaw.isEmpty()) ? "wlan0" : wlanIfaceRaw;
         String ip = wlanIpRaw == null ? "" : wlanIpRaw;
         boolean usbWifi = isUsbWlanIfaceName(iface);
-        boolean commaAlive = txOn && !commaIp.isEmpty() && (nowMs - commaSeenMs) < 30000L;
+        boolean commaAlive = txOn && !commaIp.isEmpty() && nowMs >= commaSeenMs && (nowMs - commaSeenMs) < 30000L;
         int commaTone = !txOn ? StatusDashboardOverlay.TONE_OFF
                 : (commaAlive ? StatusDashboardOverlay.TONE_OK : StatusDashboardOverlay.TONE_WARN);
         int gpsState = getGpsStatusState(st, nowMs);
@@ -4431,6 +4526,13 @@ public class CarrotBridgeMain {
         sb.append("{\n");
         sb.append("  \"bridgeVersion\": \"").append(BRIDGE_VERSION).append("\",\n");
         sb.append("  \"timestampMs\": ").append(nowMs).append(",\n");
+        // Optional hints for local readers only. A failed scan must not advertise an empty table.
+        WlanSnapshot network = latestNetwork;
+        sb.append("  \"udp7705Ready\": ").append(udp7705Bound && panel.txOn).append(",\n");
+        if (network.fresh(nowMs)) {
+            sb.append("  \"arpScanMs\": ").append(network.scanMs).append(",\n");
+            sb.append("  \"arpPeerCount\": ").append(network.peers.size()).append(",\n");
+        }
         sb.append("  \"discoveredCarrotIp\": \"").append(escapeJson(discoveredCarrotIp)).append("\",\n");
         sb.append("  \"targets\": \"").append(escapeJson(targets == null ? "[]" : targets.toString())).append("\",\n");
         sb.append("  \"routePoints\": ").append(latestRoutePointsCount).append(",\n");
@@ -5120,7 +5222,7 @@ public class CarrotBridgeMain {
         if (disc != null && !disc.isEmpty() && (now - discoveredCarrotTimeMs) < 30000L) {
             candidates.add(disc);
         }
-        Set<String> peers = latestArpPeers;
+        Set<String> peers = latestNetwork.peers;
         if (peers != null) {
             for (String p : peers) {
                 if (p != null && !p.isEmpty() && !candidates.contains(p)) {
@@ -8216,8 +8318,9 @@ public class CarrotBridgeMain {
                 } catch (Throwable ignored) {
                 }
                 String versionText = "v" + BRIDGE_VERSION + shortUpdateStatus(autoUpdText);
-                int arpCount = scanWlanArpPeers().size();
-                PanelSnapshot panel = buildPanelSnapshot(st, installDir, arpCount, now);
+                WlanSnapshot network = latestNetwork;
+                if (!network.fresh(now)) network = collectWlanSnapshot(now);
+                PanelSnapshot panel = buildPanelSnapshot(st, installDir, network, now);
                 boolean txOn = panel.txOn;
                 String commaIp = panel.commaIp;
                 boolean commaAlive = panel.commaAlive;
@@ -8591,7 +8694,7 @@ public class CarrotBridgeMain {
                         }
                     } catch (Throwable ignored) {
                     }
-                    notifyPanelWidget(buildPanelSnapshot(navStateRef, installDir, latestArpPeers.size(), System.currentTimeMillis()));
+                    notifyPanelWidget(buildPanelSnapshot(navStateRef, installDir, latestNetwork.peers.size(), System.currentTimeMillis()));
                     postToUi(REFRESH_TASK);
                 }
             }, "SetBootWirelessMode").start();
@@ -8613,7 +8716,7 @@ public class CarrotBridgeMain {
             actionBannerMsg = nextState
                     ? "콤마 데이터 전송을 다시 켰습니다"
                     : "콤마 데이터 전송을 껐습니다";
-            notifyPanelWidget(buildPanelSnapshot(navStateRef, installDir, latestArpPeers.size(), System.currentTimeMillis()));
+            notifyPanelWidget(buildPanelSnapshot(navStateRef, installDir, latestNetwork.peers.size(), System.currentTimeMillis()));
             postToUi(REFRESH_TASK);
         }
 
@@ -8855,10 +8958,12 @@ public class CarrotBridgeMain {
                 @Override
                 public void run() {
                     try {
-                        enableMnsoftClusterLogging();
                         File script = new File(installDir, "scripts/tbt-dump.sh");
                         if (script.exists()) {
+                            // The dump script already sends Eng.LogSetting before capture.
                             execCommandCapture(new String[]{"/system/bin/sh", script.getAbsolutePath()}, 200);
+                        } else {
+                            enableMnsoftClusterLogging();
                         }
                         String nowStr = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
                         File usbDir = new File("/storage/usb0/HKG_TBT_Dump");
@@ -9126,6 +9231,52 @@ public class CarrotBridgeMain {
     // =========================================================================
     // SELF-TEST SUITE (Runs on Host JVM or Target Android)
     // =========================================================================
+
+    private static void testServiceDumps(String clusterText, String locationText) throws Exception {
+        class TestReader extends ServiceDumpReader {
+            int binderCalls;
+            int commandCalls;
+            String reply;
+
+            TestReader(String name, String text) {
+                super(name, 150);
+                reply = text;
+            }
+
+            @Override String readBinder() throws Exception {
+                binderCalls++;
+                if (reply == null) throw new IOException("service unavailable");
+                return reply;
+            }
+
+            @Override String readCommand() {
+                return "fallback-" + (++commandCalls);
+            }
+        }
+
+        TestReader cluster = new TestReader(ServiceDumpReader.CLUSTER, clusterText);
+        TestReader location = new TestReader(ServiceDumpReader.LOCATION, locationText);
+        for (int i = 0; i < 120; i++) {
+            if (!clusterText.equals(cluster.read(i * 500L))) throw new AssertionError("Binder dump mismatch");
+        }
+        if (cluster.binderCalls != 120 || cluster.commandCalls != 0) {
+            throw new AssertionError("Must read a fresh snapshot every poll without spawning dumpsys");
+        }
+        cluster.reply = "TBT Info:\n";
+        if (!"fallback-1".equals(cluster.read(60000L)) || !"fallback-2".equals(cluster.read(60500L))
+                || cluster.binderCalls != 121 || !locationText.equals(location.read(60500L))) {
+            throw new AssertionError("Incomplete dump must fall back immediately, independently per service");
+        }
+        cluster.reply = clusterText;
+        location.reply = null;
+        if (!"fallback-1".equals(location.read(61000L)) || !clusterText.equals(cluster.read(120000L))
+                || cluster.commandCalls != 2 || cluster.binderCalls != 122) {
+            throw new AssertionError("Service dump exception or automatic Binder recovery failed");
+        }
+        if (!"a\nb\n".equals(readLines(new java.io.ByteArrayInputStream("a\r\nb\nc\n".getBytes(UTF8)), 2))) {
+            throw new AssertionError("Service dump line limit mismatch");
+        }
+    }
 
     public static int runSelfTest() throws Exception {
         NavState st = new NavState();
@@ -9857,6 +10008,7 @@ public class CarrotBridgeMain {
                 + "  Last Known Locations Coarse:\n"
                 + "    gps: Location[gps 37.000000,128.000000 acc=2000 et=+1h23m45s678ms Bundle[{satellites=99}]]\n";
         NavState stDump = new NavState();
+        testServiceDumps("TBT Trap Info:\n" + sampleDump + "SCC HU P Info:\n  OffRouteStatus = 7\n", sampleLocDump);
         long tDump = 800000L;
         if (!parseDumpsysLocation(sampleLocDump, stDump, (5025678L + 1000L) * 1000000L, tDump, null)
                 || stDump.gpsSatUsed != 11 || Math.abs(stDump.lat - 36.63581) > 0.0001) {
@@ -9896,6 +10048,28 @@ public class CarrotBridgeMain {
             }
 
             File testTrace = new File(testTmpRoot, "tbt_live_trace.log");
+            NavState traceState = new NavState();
+            String subInfo = "I/Java_Layer: [Cluster] [IL TBT Sub Info - 0x4D] Distance To Destination = 2.3km";
+            parseLogcatLine("I/Java_Layer: [Cluster] [POSInfo] RangeSpeed = 95", traceState, testTrace, 60000L);
+            if (testTrace.exists() || traceState.stdPosRangeAvgSpeed != 95) {
+                throw new AssertionError("Idle logging must not suppress navigation updates");
+            }
+            parseLogcatLine(subInfo, traceState, testTrace, 61000L);
+            long traceBytes = testTrace.length();
+            parseLogcatLine(subInfo, traceState, testTrace, 62000L);
+            parseLogcatLine("I/Java_Layer: [Cluster] [POSInfo] Size : 8", traceState, testTrace, 63000L);
+            if (traceBytes == 0L || traceBytes != testTrace.length() || traceState.lastLogcatSubInfoMs != 62000L
+                    || needsClusterWake(63000L, 1000L, traceState.lastMnsoftLogMs)
+                    || !needsClusterWake(67500L, 1000L, traceState.lastMnsoftLogMs)
+                    || needsClusterWake(68500L, 67500L, traceState.lastMnsoftLogMs)) {
+                throw new AssertionError("Duplicate filtering or MNsoft logger wake timing failed");
+            }
+            traceState.fullTrace = true;
+            parseLogcatLine(subInfo, traceState, testTrace, 64000L);
+            if (testTrace.length() <= traceBytes || !traceSampleDue(true, 64000L, 63000L)
+                    || traceSampleDue(false, 64000L, 63000L) || !traceSampleDue(false, 73000L, 63000L)) {
+                throw new AssertionError("Detailed trace override or sample interval failed");
+            }
             FileOutputStream padFos = new FileOutputStream(testTrace);
             try {
                 byte[] chunk = new byte[4096];
@@ -9955,6 +10129,16 @@ public class CarrotBridgeMain {
             throw new AssertionError("PanelSnapshot tunnel/off mismatch: " + pTunnel.signature());
         }
         String statusJsonStr = buildStatusJsonString(stPanel3d, pkt.toJson(), new LinkedHashSet<String>(), p3d);
+        List<WlanNetInfo> nets = Collections.singletonList(new WlanNetInfo("192.168.0.1", "192.168.0.255"));
+        WlanSnapshot emptyTable = new WlanSnapshot(nowV2, nets, Collections.<String>emptySet());
+        if (!emptyTable.fresh(nowV2 + 3499L) || emptyTable.fresh(nowV2 + 3500L)
+                || emptyTable.fresh(nowV2 - 1L) || new WlanSnapshot(nowV2, nets, null).fresh(nowV2)
+                || new WlanSnapshot(nowV2, Collections.<WlanNetInfo>emptyList(), emptyTable.peers).fresh(nowV2)
+                || statusJsonStr.contains("\"arpScanMs\"") || !statusJsonStr.contains("\"udp7705Ready\": false")
+                || !statusJsonStr.contains("\"lastPacket\": " + pkt.toJson())
+                || pkt.toJson().contains("arpScanMs") || pkt.toJson().contains("udp7705Ready")) {
+            throw new AssertionError("Network snapshot freshness or UDP / status separation failed");
+        }
         if (!statusJsonStr.contains("\"commaValue\": \"연결됨\"")
                 || !statusJsonStr.contains("\"gpsTileValue\": \"위성 3D · 9기\"")
                 || !statusJsonStr.contains("\"gpsMeterPct\": 69")
@@ -10344,6 +10528,11 @@ public class CarrotBridgeMain {
                 "10.58.184.218    0x1         0x2         aa:bb:cc:dd:ee:05     *        rmnet0",
                 "192.168.0.123    0x1         0x2         aa:bb:cc:dd:ee:06     *        eth0");
         Set<String> parsedArp = parseWlanArpPeers(arpSample, dualWlans);
+        if (parseWlanArpPeers(Arrays.asList(arpSample.get(0), "truncated"), dualWlans) != null
+                || parseWlanArpPeers(Collections.<String>emptyList(), dualWlans) != null
+                || !parseWlanArpPeers(Collections.singletonList(arpSample.get(0)), dualWlans).isEmpty()) {
+            throw new AssertionError("Failed and empty ARP scans must be distinct");
+        }
         if (parsedArp.size() != 3
                 || !parsedArp.contains("192.168.0.103")
                 || !parsedArp.contains("192.168.43.50")

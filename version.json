@@ -11,11 +11,11 @@
   "files": {
     "svc/bridge-daemon.sh": {
       "remote": "package_carrotnavi_bridge/svc/bridge-daemon.sh",
-      "sha256": "661db297919671a7a798a656118b273a910e630b93dbb32014af3fabbdbc1ac6"
+      "sha256": "cf8bf4ecb8cf8e14bdbfe9283424eeffb6fdb8cf811c5bd2ceed326550ce6969"
     },
     "bin/launch.sh": {
       "remote": "package_carrotnavi_bridge/bin/launch.sh",
-      "sha256": "36962e4cd6ad90a9f15a4f045ba567ffc5a5926d9485b5bda65a5d7649193fb5"
+      "sha256": "9c2efb2c4750788bbe7e636a26cba9168e283fd0f9c4aab45832839d1a5db638"
     },
     "scripts/tbt-dump.sh": {
       "remote": "package_carrotnavi_bridge/scripts/tbt-dump.sh",

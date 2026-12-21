@@ -70,9 +70,11 @@ fi
         esac
     fi
 
-    am broadcast -a com.android.Eng.LogSetting --eia intArray 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 >/dev/null 2>&1
     if [ -x "$INSTALL_DIR/scripts/tbt-dump.sh" ]; then
+        # tbt-dump.sh already wakes the logger before capturing.
         /system/bin/sh "$INSTALL_DIR/scripts/tbt-dump.sh" >/dev/null 2>&1 &
+    else
+        am broadcast -a com.android.Eng.LogSetting --eia intArray 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 >/dev/null 2>&1
     fi
 
     echo 1 > "$RAM_TMP/carrotbridge_check_update" 2>/dev/null
