@@ -36,8 +36,9 @@
 
 3. **GitHub 자동 업데이트 (OTA)**
    - `rmnet1`(블루링크 폐쇄망 DNS `172.19.140.37`) 함정을 우회하기 위해 공용 LTE(`rmnet0`)를 통한 직접 UDP DNS 쿼리(`8.8.8.8` / `1.1.1.1`) 수행
-   - Android 4.4.2 `conscrypt.odex`의 `TLSv1.2` + SNI(`setHostname`) 명시적 활성화
-   - [`version.json`](version.json) 및 `carrotbridge.jar.sha256` 기반 `SHA-256` 무결성 검증과 데몬 비정상 종료 시 `.bak` 자동 롤백 워치독 내장
+   - 1.3.12부터 OTA는 HTTPS와 TLS 1.2를 사용합니다. 매 연결에서 시스템 신뢰 체인과 호스트명을 확인하고 지정된 GitHub 호스트로만 이동합니다. 인증서 검증이 실패하면 설치를 중지합니다.
+   - 기존 HMG 작성자 공개키로 [매니페스트](version.json)의 전자서명을 확인합니다. 버전별 고정 URL과 파일 크기, SHA-256, JAR 내부의 전체 파일 구성이 맞아야 설치할 수 있습니다.
+   - 새 버전의 상태 파일이 정상적으로 기록될 때까지 이전 묶음을 보관합니다. [구버전 전환과 장애 복구 절차](package_carrotnavi_bridge/OTA.md)를 참고하세요.
    - `/system/bin/hmgapid`가 있는 차량(또는 추후 HMG-API를 설치한 차량)은 다음 내비 ON 확인 시 `carrotbridge-panel.zip`을 자동 다운로드·무결성 검증 후 `hmgapid engine install` + `apply`까지 자동 동기화 (미설치 차량은 완전히 건너뜀)
    - 브릿지 또는 HMG-API 패널 자동 업데이트가 완료되면 `version.json`의 `release_notes`(없을 시 `changelog/v<버전>.md`)를 읽어 화면 중앙에 20초 자동 닫힘 팝업으로 변경 내용을 안내
 
@@ -52,7 +53,7 @@
 
 5. **MAP 버튼 3연타 & NEMESIS 대시보드 상태 오버레이 (`StatusDashboardOverlay`, 시안 E · Bento 타일)**
    - 전면 물리 `MAP` 버튼을 연속 3번 누르거나(`ivi_mode_broadcast` `KEYCODE_SHORTCUT_MAP` / `com.hkmc.intent.action.MAP_SHORTCUT` 감지), NEMESIS 대시보드에서 `CarrotNavi 7706 Bridge`를 선택하면 **전체화면(1920×720, 1280×480dp) 상태 대시보드**가 즉시 표시됨 (다시 MAP 3연타 또는 `닫기`로 닫힘, 항상 `타일 홈` 탭으로 열리며 좁은 분할화면 폭 `1050dp` 미만에서는 우측 열을 자동 접고 상단 상태 점으로 전환)
-   - **상단 바**: 패키지 버전·업데이트 상태(`v1.3.11 · 최신`), `타일 홈 | 무선 · 도구` 탭, 분할화면 전용 컴팩트 상태 점(`● IP · ● GPS · ● 무선`), 종합 상태(`정상` / `확인 필요` / `전송 꺼짐`), 자동 닫힘 카운터(`58초 후 닫힘`, 터치 시 `일시정지`/`재개`, 다시 열면 초기화), 닫기 버튼
+   - **상단 바**: 패키지 버전·업데이트 상태(`v1.3.12 · 최신`), `타일 홈 | 무선 · 도구` 탭, 분할화면 전용 컴팩트 상태 점(`● IP · ● GPS · ● 무선`), 종합 상태(`정상` / `확인 필요` / `전송 꺼짐`), 자동 닫힘 카운터(`58초 후 닫힘`, 터치 시 `일시정지`/`재개`, 다시 열면 초기화), 닫기 버튼
    - **타일 홈 탭**
      - **주행·단속 히어로 타일**: 제한속도 원형 표지(평상시 파란색 `#2B7DE9` · 이벤트 활성 시 빨간색 `#C93A3A`), 한국 도로표지판 스타일 심볼(고정식 카메라 · 이동식 카메라 · 신호과속단속카메라 · 과속방지턱 · 어린이보호구역 · 구간단속), 남은 거리/진행 막대, 동시 방지턱·보호구역 알림 스트립, 현재 차속, 구간 평균속도(탄력 해제 여부·추정값·콤마 `AutoNaviSpeedSafetyFactor` 반영 적용 속도 표시 포함)
      - **경로 안내 바**: 회전 아이콘(좌·우·완만한 좌우·U턴·회전교차로·톨게이트·도착), 남은 거리, 회전명, 한글 교차로명, 다음 안내, 목적지까지 거리·시간 (미안내 시 `경로 안내 없음` 표시)
@@ -74,12 +75,14 @@
 
 ## 빌드 방법
 
+서명된 버전을 재현할 때는 JDK 17과 Android Build Tools 36.0.0을 사용합니다. [릴리스 빌드와 검증 방법](package_carrotnavi_bridge/OTA.md)에 패널 검증과 이전 버전 모의 시험을 정리했습니다.
+
 ```bash
 # CarrotNavi 7706 Bridge 패키지 및 USB 번들(HKG_5W_CarrotNavi_USB.zip) 빌드
 python package_carrotnavi_bridge/build_package.py
 
 # HMG-API 순정 앱 메뉴·사용자 버튼(★)·분할화면 모드(carrotbridge-panel-1.2.2.zip) 빌드
-python package_hmgapi_panel/build_mod.py
+python package_hmgapi_panel/build_mod.py --require-keys
 
 # Engineering WiFi Info 단독 패키지 빌드
 python package_engineering_wifiinfo/build_package.py

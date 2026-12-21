@@ -2,6 +2,8 @@
 """Build NEMESIS install package, DEX jar, version.json, and USB bundle for HKG_5W_CarrotNavi."""
 from __future__ import annotations
 
+import argparse
+import base64
 import hashlib
 import json
 import os
@@ -24,7 +26,7 @@ USB_ROOT_DIR = BUILD_DIR / "usb_root"
 OUTER_ZIP_PATH = REPO_ROOT / "HKG_5W_CarrotNavi_USB.zip"
 VERSION_JSON_PATH = REPO_ROOT / "version.json"
 
-BRIDGE_VERSION = "1.3.11"
+BRIDGE_VERSION = "1.3.12"
 GITHUB_OWNER = "GRT47"
 GITHUB_REPO = "HKG_5W_CarrotNavi"
 GITHUB_BRANCH = "main"
@@ -80,9 +82,10 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def normalize_lf(path: Path) -> bytes:
-    raw = path.read_bytes().replace(b"\r\n", b"\n")
-    path.write_bytes(raw)
+def require_lf(path: Path) -> bytes:
+    raw = path.read_bytes()
+    if b"\r" in raw:
+        raise RuntimeError(f"Use the repository LF checkout for {path}")
     return raw
 
 
@@ -164,27 +167,115 @@ def verify_dex_classes(dex_bytes: bytes) -> None:
         raise RuntimeError("IGpsStatusListener$Stub must be referenced externally, not defined in DEX")
 
 
-def build() -> None:
+PANEL_SHA = "b87310dc9f505b9962b02b7496221af6f6d9e1cc05fb3b690ea969b82d30e760"
+PANEL_SIZE = 107268
+AUTHOR_SHA = "770b42026fce5655f1524f1058406cfa83653c1511aa7f61f3f9a7dd358f0eb4"
+APK_CERT_SHA = "876f02f4d1d5869fa7a5ec06bdbe3d81cc4dc4e7ad3ecf9c89089b478fe66e9a"
+OTA_FILES = ["NEMESIS.data", "config/bridge_config.json", "scripts/post.sh",
+             "scripts/preun.sh", "scripts/tbt-dump.sh", "bin/launch.sh", "svc/bridge-daemon.sh"]
+
+
+def pack(zf, name, data):
+    # Avoid machine-dependent ZIP timestamps, permissions, host OS and compression.
+    info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
+    info.create_system = 3
+    info.external_attr = (0o100755 if name.endswith(".sh") else 0o100644) << 16
+    zf.writestr(info, data)
+
+
+def descriptor(data):
+    return {"size": len(data), "sha256": sha256_bytes(data)}
+
+
+def manifest(jar, sign):
+    repo = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}"
+    base = f"{repo}/releases/download/v{BRIDGE_VERSION}/"
+    panel = json.loads((REPO_ROOT / "package_hmgapi_panel/mod.json").read_text(encoding="utf-8"))
+    if panel["version"] != "1.2.2":
+        raise RuntimeError("Review and verify the new signed panel before changing the release pin")
+    doc = {
+        "version": BRIDGE_VERSION, "package": "carrotnavi.bridge", "branch": GITHUB_BRANCH,
+        "repository": repo + ".git",
+        "release_jar_url": base + "carrotbridge.jar",
+        "jar_sha256_url": base + "carrotbridge.jar.sha256",
+        "release_panel_version": panel["version"],
+        "release_panel_zip_url": base + "carrotbridge-panel.zip",
+        "panel_sha256_url": base + "carrotbridge-panel.zip.sha256",
+        "jar": descriptor(jar), "panel": {"size": PANEL_SIZE, "sha256": PANEL_SHA},
+        # Old clients MUST use their strict file verifier for just the JAR. Do not
+        # expose the old optional sidecar fields (short hashes / ignored panel errors).
+        "bootstrap": {"bin/carrotbridge.jar": {"remote": base + "carrotbridge.jar", "sha256": sha256_bytes(jar)}},
+        "files": {name: descriptor((BASE_DIR / name).read_bytes()) for name in OTA_FILES},
+        "release_notes": extract_release_notes(REPO_ROOT / "changelog" / f"v{BRIDGE_VERSION}.md"),
+    }
+    if not doc["release_notes"]:
+        raise RuntimeError("Missing release notes")
+    payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if sign:
+        # Explicit, offline release preparation only. No key creation or key material in CI.
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        key = Path.home() / ".hmgapi_keys/carrotbridge_author.key"
+        pub = base64.b64decode(key.with_suffix(".key.pub").read_bytes().strip(), validate=True)
+        if sha256_bytes(pub) != AUTHOR_SHA:
+            raise RuntimeError("Unrecognized existing HMG author")
+        private = serialization.load_der_private_key(base64.b64decode(key.read_bytes().strip(), validate=True), None)
+        data = b"carrotnavi.bridge:main:ota-v1\n" + payload
+        signature = private.sign(data, ec.ECDSA(hashes.SHA256()))
+        serialization.load_der_public_key(pub).verify(signature, data, ec.ECDSA(hashes.SHA256()))
+        wire = payload[:-1] + b',"signature":"' + signature.hex().encode() + b'"}\n'
+    else:
+        wire = VERSION_JSON_PATH.read_bytes()
+        if not wire.startswith(payload[:-1] + b',"signature":"'):
+            raise RuntimeError("Build differs from signed version.json. Check D8/JDK and source. Do not publish.")
+    path = BUILD_DIR / "version.json"
+    path.write_bytes(wire)
+    java_cp = os.pathsep.join(map(str, [CLASSES_DIR, STUB_CLASSES_DIR]))
+    subprocess.run([find_java(), "-cp", java_cp, "com.hkg.carrotbridge.OtaManifest",
+                    str(path), str(BUILD_DIR / "carrotbridge.jar")], check=True)
+    if sign:
+        VERSION_JSON_PATH.write_bytes(wire)
+    return wire
+
+
+def verify_panel(path, d8):
+    data = path.read_bytes()
+    if len(data) != PANEL_SIZE or sha256_bytes(data) != PANEL_SHA:
+        raise RuntimeError("Panel differs from the published 1.2.2 package")
+    stage = BUILD_DIR / "panel-check"
+    with zipfile.ZipFile(path) as zf:
+        zf.extractall(stage)
+    meta = json.loads((stage / "META-HMGAPI/manifest.json").read_bytes())
+    if sha256_bytes(base64.b64decode(meta["key"])) != AUTHOR_SHA or meta["version"] != "1.2.2" or meta["id"] != "carrotbridge-panel":
+        raise RuntimeError("Panel author or identity mismatch")
+    signer = REPO_ROOT / "package_hmgapi_panel/signer/HmgModSigner.java"
+    subprocess.run([find_javac(), "--release", "8", "-encoding", "UTF-8", "-d", str(BUILD_DIR), str(signer)], check=True)
+    subprocess.run([find_java(), "-cp", str(BUILD_DIR), "HmgModSigner", "verify", str(stage)], check=True)
+    apktool = Path(d8).with_name("apksigner.bat" if os.name == "nt" else "apksigner")
+    out = subprocess.check_output([str(apktool), "verify", "--min-sdk-version", "19", "--verbose",
+                                  "--print-certs", str(stage / "app/CarrotPanel.apk")])
+    if b"Verified using v1 scheme (JAR signing): true" not in out or APK_CERT_SHA.encode() not in out:
+        raise RuntimeError("Panel APK signing certificate or v1 verification failed")
+    (BUILD_DIR / "carrotbridge-panel.zip").write_bytes(data)
+    (BUILD_DIR / "carrotbridge-panel.zip.sha256").write_bytes(f"{PANEL_SHA}  carrotbridge-panel.zip\n".encode())
+
+
+def build(sign=False, panel=None) -> None:
     if BUILD_DIR.exists():
-        shutil.rmtree(BUILD_DIR)
+        import time
+        archive = BASE_DIR / "out"
+        archive.mkdir(exist_ok=True)
+        BUILD_DIR.rename(archive / ("build-" + str(time.time_ns())))
     STUB_CLASSES_DIR.mkdir(parents=True, exist_ok=True)
     CLASSES_DIR.mkdir(parents=True, exist_ok=True)
     DEX_DIR.mkdir(parents=True, exist_ok=True)
     PKG_STAGE_DIR.mkdir(parents=True, exist_ok=True)
     USB_ROOT_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 1. Normalize LF line endings on all source scripts/configs
-    source_files = [
-        "NEMESIS.data",
-        "config/bridge_config.json",
-        "scripts/post.sh",
-        "scripts/preun.sh",
-        "scripts/tbt-dump.sh",
-        "bin/launch.sh",
-        "svc/bridge-daemon.sh",
-    ]
+    # 1. Check LF line endings on all source scripts/configs
+    source_files = OTA_FILES
     for rel in source_files:
-        normalize_lf(BASE_DIR / rel)
+        require_lf(BASE_DIR / rel)
 
     # 1b. Verify NEMESIS.data separates descriptor schema version (<= 1.3) from package-version
     nemesis_data = (BASE_DIR / "NEMESIS.data").read_text(encoding="utf-8")
@@ -200,42 +291,9 @@ def build() -> None:
             f"(found {m_pkgver.group(1) if m_pkgver else 'missing'})"
         )
 
-    # 2. Generate version.json in repository root with SHA-256 hashes of updatable source files
-    updatable_map = {
-        "svc/bridge-daemon.sh": "package_carrotnavi_bridge/svc/bridge-daemon.sh",
-        "bin/launch.sh": "package_carrotnavi_bridge/bin/launch.sh",
-        "scripts/tbt-dump.sh": "package_carrotnavi_bridge/scripts/tbt-dump.sh",
-        "config/bridge_config.json": "package_carrotnavi_bridge/config/bridge_config.json",
-    }
-    files_manifest = {}
-    for target_rel, repo_rel in updatable_map.items():
-        data = (REPO_ROOT / repo_rel).read_bytes()
-        files_manifest[target_rel] = {
-            "remote": repo_rel,
-            "sha256": sha256_bytes(data),
-        }
-
-    panel_mod_path = REPO_ROOT / "package_hmgapi_panel" / "mod.json"
-    panel_version = ""
-    if panel_mod_path.is_file():
-        panel_version = str(json.loads(panel_mod_path.read_text(encoding="utf-8")).get("version", "")).strip()
-
-    release_notes = extract_release_notes(REPO_ROOT / "changelog" / f"v{BRIDGE_VERSION}.md")
-
-    version_doc = {
-        "version": BRIDGE_VERSION,
-        "repository": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git",
-        "branch": GITHUB_BRANCH,
-        "release_jar_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest/download/carrotbridge.jar",
-        "release_jar_sha256_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest/download/carrotbridge.jar.sha256",
-        "release_panel_version": panel_version,
-        "release_panel_zip_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest/download/carrotbridge-panel.zip",
-        "release_panel_zip_sha256_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest/download/carrotbridge-panel.zip.sha256",
-        "release_notes": release_notes,
-        "files": files_manifest,
-    }
-    version_bytes = (json.dumps(version_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    VERSION_JSON_PATH.write_bytes(version_bytes)
+    main = (BASE_DIR / "src_java/com/hkg/carrotbridge/CarrotBridgeMain.java").read_text(encoding="utf-8")
+    if f'BRIDGE_VERSION = "{BRIDGE_VERSION}";' not in main:
+        raise RuntimeError("Java and package versions differ")
 
     # 3. Compile compile-only Android stubs, then application Java sources (Java 8 target -> Android API 19 DEX)
     javac = find_javac()
@@ -280,9 +338,17 @@ def build() -> None:
 
     jar_path = BUILD_DIR / "carrotbridge.jar"
     with zipfile.ZipFile(jar_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zinfo = zipfile.ZipInfo("classes.dex", date_time=(2026, 1, 1, 0, 0, 0))
-        zinfo.compress_type = zipfile.ZIP_DEFLATED
-        zf.writestr(zinfo, dex_bytes)
+        pack(zf, "classes.dex", dex_bytes)
+        for rel in OTA_FILES:
+            pack(zf, "ota/" + rel, (BASE_DIR / rel).read_bytes())
+        # The legacy client backs up the JAR but overwrites version.json.
+        for commit in ("87ac8f1", "c55c259", "9c0aa0e"):
+            rel = "legacy/" + commit + ".json"
+            pack(zf, rel, (BASE_DIR / rel).read_bytes())
+
+    if panel:
+        verify_panel(panel, d8)
+    version_bytes = manifest(jar_path.read_bytes(), sign)
 
     jar_sha = sha256_bytes(jar_path.read_bytes())
     (BUILD_DIR / "carrotbridge.jar.sha256").write_bytes(f"{jar_sha}  carrotbridge.jar\n".encode("utf-8"))
@@ -306,7 +372,7 @@ def build() -> None:
         for file_path in sorted(PKG_STAGE_DIR.rglob("*")):
             if file_path.is_file():
                 arcname = file_path.relative_to(PKG_STAGE_DIR).as_posix()
-                zf.write(file_path, arcname)
+                pack(zf, arcname, file_path.read_bytes())
 
     # 8. Build USB root descriptor (usb_root/NEMESIS.data)
     usb_meta = (
@@ -322,7 +388,7 @@ def build() -> None:
         for file_path in sorted(USB_ROOT_DIR.rglob("*")):
             if file_path.is_file():
                 arcname = file_path.relative_to(USB_ROOT_DIR).as_posix()
-                zf.write(file_path, arcname)
+                pack(zf, arcname, file_path.read_bytes())
 
     print(f"Built DEX jar:       {jar_path} ({jar_path.stat().st_size} bytes, sha256={jar_sha[:16]}...)")
     print(f"Built inner package: {inner_zip_path} ({inner_zip_path.stat().st_size} bytes)")
@@ -330,4 +396,10 @@ def build() -> None:
 
 
 if __name__ == "__main__":
-    build()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--panel", type=Path, help="Published 1.2.2 panel ZIP, required for release")
+    parser.add_argument("--sign-ota", action="store_true", help="Sign with the existing trusted HMG author")
+    args = parser.parse_args()
+    if args.sign_ota and not args.panel:
+        parser.error("--sign-ota requires --panel")
+    build(args.sign_ota, args.panel)

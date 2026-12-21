@@ -1,72 +1,99 @@
-name: Build and Publish Release
+name: Verify and publish CarrotNavi
 
+# Publish the exact release candidate BEFORE advancing main/version.json.
+# A main push, a tag push or a rerun must never replace existing assets.
 on:
   push:
-    branches:
-      - main
-    tags:
-      - 'v*'
+    branches: ['release/carrot-v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: carrot-release
+  cancel-in-progress: false
 
 jobs:
   release:
+    if: startsWith(github.ref, 'refs/heads/release/carrot-v') && github.repository == 'GRT47/HKG_5W_CarrotNavi'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Build DEX JAR and USB Package from source
+      - name: Check candidate and select the existing SDK and JDK
         run: |
-          python3 package_carrotnavi_bridge/build_package.py
-          ls -lh package_carrotnavi_bridge/build/carrotbridge.jar package_carrotnavi_bridge/build/carrotbridge.jar.sha256 HKG_5W_CarrotNavi_USB.zip
-          cat package_carrotnavi_bridge/build/carrotbridge.jar.sha256
+          set -euo pipefail
+          tag="v$(python3 -c 'import json; print(json.load(open("version.json"))["version"])')"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "release/carrot-$tag" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD^)" == "$(git rev-parse origin/main)" ]]
+          test -x "$JAVA_HOME_17_X64/bin/javac"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/d8"
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
 
-      - name: Build HMG-API Split-Screen Panel Mod
-        id: build_panel
+      - name: Reproduce the signed payload and exercise legacy upgrades
+        run: |
+          set -euo pipefail
+          previous="https://github.com/$GITHUB_REPOSITORY/releases/download/v1.3.11"
+          curl -fsSL --proto '=https' --proto-redir '=https' "$previous/carrotbridge-panel.zip" -o "$RUNNER_TEMP/panel.zip"
+          curl -fsSL --proto '=https' --proto-redir '=https' "$previous/carrotbridge.jar" -o "$RUNNER_TEMP/old.jar"
+          python3 package_carrotnavi_bridge/build_package.py --panel "$RUNNER_TEMP/panel.zip"
+          python3 package_carrotnavi_bridge/tests/verify.py --published-jar "$RUNNER_TEMP/old.jar"
+          git diff --exit-code
+
+      - name: Verify draft assets, publish a new tag and verify public downloads
         env:
-          HMGAPI_AUTHOR_KEY: ${{ secrets.HMGAPI_AUTHOR_KEY }}
-          HMGAPI_AUTHOR_PUB: ${{ secrets.HMGAPI_AUTHOR_PUB }}
-          HMGAPI_APK_KEYSTORE_B64: ${{ secrets.HMGAPI_APK_KEYSTORE_B64 }}
-          HMGAPI_APK_KEY_PASS: ${{ secrets.HMGAPI_APK_KEY_PASS }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -n "${HMGAPI_AUTHOR_KEY}" ] && [ -n "${HMGAPI_AUTHOR_PUB}" ] && [ -n "${HMGAPI_APK_KEYSTORE_B64}" ]; then
-            python3 package_hmgapi_panel/build_mod.py --require-keys
-            ls -lh package_hmgapi_panel/build/carrotbridge-panel.zip package_hmgapi_panel/build/carrotbridge-panel.zip.sha256
-            cat package_hmgapi_panel/build/carrotbridge-panel.zip.sha256
-            echo "built=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::HMG-API panel signing secrets (HMGAPI_AUTHOR_KEY, HMGAPI_AUTHOR_PUB, HMGAPI_APK_KEYSTORE_B64) are not set; skipping carrotbridge-panel.zip upload."
-            echo "built=false" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          remote="https://github.com/$GITHUB_REPOSITORY"
+          api="repos/$GITHUB_REPOSITORY"
+          base="$(git rev-parse HEAD^)"
+          guard() {
+            local refs
+            refs="$(git ls-remote "$remote.git" refs/heads/main "refs/heads/$GITHUB_REF_NAME" "refs/tags/$TAG")"
+            [[ "$(awk '$2=="refs/heads/main"{print $1}' <<<"$refs")" == "$base" ]]
+            [[ "$(awk -v b="refs/heads/$GITHUB_REF_NAME" '$2==b{print $1}' <<<"$refs")" == "$GITHUB_SHA" ]]
+            [[ "$(awk -v t="refs/tags/$TAG" '$2==t{print $1}' <<<"$refs")" == "" ]]
+          }
+          guard
+          existing="$(gh api --paginate "$api/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq "$TAG" <<<"$existing"; then
+            echo "::error::Release or draft already exists. No assets changed."
+            exit 1
           fi
-
-      - name: Publish GitHub Release Assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PANEL_BUILT: ${{ steps.build_panel.outputs.built }}
-        run: |
-          VER=$(python3 -c "import json; print(json.load(open('version.json'))['version'])")
-          TAG="v${VER}"
-          echo "Publishing release ${TAG}..."
-          ASSETS=(
-            package_carrotnavi_bridge/build/carrotbridge.jar
-            package_carrotnavi_bridge/build/carrotbridge.jar.sha256
-            HKG_5W_CarrotNavi_USB.zip
-          )
-          if [ "${PANEL_BUILT}" = "true" ]; then
-            ASSETS+=(
-              package_hmgapi_panel/build/carrotbridge-panel.zip
-              package_hmgapi_panel/build/carrotbridge-panel.zip.sha256
-            )
-          fi
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
-            gh release edit "${TAG}" --latest
-          else
-            gh release create "${TAG}" "${ASSETS[@]}" \
-              --title "HKG 5W CarrotNavi Bridge ${TAG}" \
-              --notes "Automated build and release of ${TAG} from pure source." \
-              --latest
-          fi
+          b=package_carrotnavi_bridge/build
+          assets=("$b"/carrotbridge.jar{,.sha256} "$b"/carrotbridge-panel.zip{,.sha256} HKG_5W_CarrotNavi_USB.zip version.json)
+          gh release create "$TAG" "${assets[@]}" --draft --target "$GITHUB_SHA" \
+            --title "HKG 5W CarrotNavi Bridge $TAG" --notes-file "changelog/$TAG.md"
+          id="$(gh api --paginate "$api/releases?per_page=100" --jq '.[] | select(.draft) | [.tag_name,.target_commitish,.id] | @tsv' |
+            awk -v tag="$TAG" -v sha="$GITHUB_SHA" '$1==tag && $2==sha{print $3}')"
+          [[ "$id" =~ ^[0-9]+$ ]]
+          gh api "$api/releases/$id/assets" > "$RUNNER_TEMP/assets.json"
+          jq -e 'length==6' "$RUNNER_TEMP/assets.json" >/dev/null
+          for file in "${assets[@]}"; do
+            name="$(basename "$file")"
+            aid="$(jq -er --arg name "$name" '.[] | select(.name==$name and .state=="uploaded") | .id' "$RUNNER_TEMP/assets.json")"
+            gh api "$api/releases/assets/$aid" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/asset"
+            cmp "$file" "$RUNNER_TEMP/asset"
+          done
+          guard
+          gh api -X PATCH "$api/releases/$id" -F draft=false -f make_latest=true --silent
+          [[ "$(gh api "$api/git/ref/tags/$TAG" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          [[ "$(gh api "$api/releases/latest" --jq .tag_name)" == "$TAG" ]]
+          for file in "${assets[@]}"; do
+            curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
+              "$remote/releases/download/$TAG/$(basename "$file")" -o "$RUNNER_TEMP/public"
+            cmp "$file" "$RUNNER_TEMP/public"
+          done
+          echo "Verified $TAG at $GITHUB_SHA. Main has not been advanced." >> "$GITHUB_STEP_SUMMARY"

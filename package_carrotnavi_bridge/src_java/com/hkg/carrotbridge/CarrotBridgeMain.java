@@ -26,8 +26,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.Charset;
 import java.security.MessageDigest;
-import java.security.SecureRandom;
-import java.security.cert.X509Certificate;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -48,8 +46,6 @@ import java.util.regex.Pattern;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
 
 /**
  * HKG Standard Gen5W (Android 4.4.2 API 19) -> CarrotPilot 7706 Bridge & GitHub Auto-Updater.
@@ -68,7 +64,7 @@ import javax.net.ssl.X509TrustManager;
  */
 public class CarrotBridgeMain {
 
-    public static final String BRIDGE_VERSION = "1.3.11";
+    public static final String BRIDGE_VERSION = "1.3.12";
     public static final long GPS_STALE_TIMEOUT_MS = 2500L;
     public static final int BUMP_HOLD_DIST_M = 6;
     public static final int BUMP_FALLBACK_DEFAULT_DIST_M = 40;
@@ -3468,14 +3464,9 @@ public class CarrotBridgeMain {
                             StatusDashboardOverlay.notifyUpdateResult(0, nowStr);
                         }
                     } else if (rc == 10) {
-                        lastAutoUpdateStatus = "새 버전 적용 완료 -> 데몬 재시작 중 (" + nowStr + ")";
+                        lastAutoUpdateStatus = "새 버전 기동 확인 대기 (" + nowStr + ")";
                         if (fromUi) {
                             StatusDashboardOverlay.notifyUpdateResult(10, nowStr);
-                        }
-                        try {
-                            ensureRamTmpDir();
-                            writeBytesNoSync(new File(OTA_RESTART_FLAG_PATH), "1".getBytes(UTF8));
-                        } catch (Exception ignored) {
                         }
                         try { Thread.sleep(1200L); } catch (InterruptedException ignored) {}
                         System.exit(0); // Watchdog in bridge-daemon.sh immediately restarts updated JAR
@@ -3742,6 +3733,8 @@ public class CarrotBridgeMain {
     public static void runDaemon(final String installDir) throws Exception {
         setProcessArgV0(PROCESS_ARGV0);
         ensureRamTmpDir();
+        final OtaUpdate ota = updater(installDir);
+        final boolean trial = ota.startup();
         final NavState navState = new NavState();
         final File dumpDir = new File(DUMP_DIR_PATH);
         if (!dumpDir.exists()) dumpDir.mkdirs();
@@ -3764,7 +3757,8 @@ public class CarrotBridgeMain {
         if (startupPopup == null) {
             startupPopup = detectRecentOtaUpgradeForPopup(installDir, BRIDGE_VERSION, System.currentTimeMillis());
         }
-        if (startupPopup != null) {
+        final UpdatePopupInfo trialPopup = trial ? startupPopup : null;
+        if (!trial && startupPopup != null) {
             markUpdatePopupShownInRam(BRIDGE_VERSION);
             StatusDashboardOverlay.showUpdatePopupDelayed(startupPopup, 1500L);
         }
@@ -4025,6 +4019,8 @@ public class CarrotBridgeMain {
         long lastPanelCheckMs = 0L;
         long lastPanelBroadcastMs = 0L;
         String lastPanelSig = "";
+        boolean confirmPending = trial;
+        final long startupNs = System.nanoTime();
 
         while (true) {
             long now = System.currentTimeMillis();
@@ -4100,7 +4096,30 @@ public class CarrotBridgeMain {
                 boolean changed = !sig.equals(lastPanelSig);
                 if (statusNeedDisk || changed) {
                     lastStatusWriteMs = now;
-                    writeStatusFile(statusFile, navState, json, targets, panelSnap);
+                    boolean published = writeStatusFile(statusFile, navState, json, targets, panelSnap);
+                    if (confirmPending && !published && System.nanoTime() - startupNs >= 60000000000L) {
+                        throw new IOException("OTA health status could not be published");
+                    }
+                    if (confirmPending && published && System.nanoTime() - startupNs >= 20000000000L) {
+                        confirmPending = false;
+                        new Thread(new Runnable() {
+                            @Override public void run() {
+                                try {
+                                    ota.confirm();
+                                } catch (Exception e) {
+                                    System.out.println("[AutoUpdate] Boot validation failed: " + e);
+                                    System.exit(1);
+                                    return;
+                                }
+                                lastAutoUpdateStatus = "업데이트 완료 (v" + BRIDGE_VERSION + ")";
+                                if (trialPopup != null) {
+                                    markUpdatePopupShownInRam(BRIDGE_VERSION);
+                                    StatusDashboardOverlay.showUpdatePopup(trialPopup);
+                                }
+                                if (isHmgApiInstalled()) triggerBackgroundAutoUpdate(installDir, 0L, false);
+                            }
+                        }, "OtaConfirm").start();
+                    }
                     if (statusNeedDisk && traceSampleDue(navState.fullTrace, now, lastTxTraceMs)
                             && navState.isGuidanceActive()) {
                         lastTxTraceMs = now;
@@ -4568,12 +4587,14 @@ public class CarrotBridgeMain {
         writeStatusFile(statusFile, st, lastPacketJson, targets, null);
     }
 
-    private static void writeStatusFile(File statusFile, NavState st, String lastPacketJson,
+    private static boolean writeStatusFile(File statusFile, NavState st, String lastPacketJson,
                                         Set<String> targets, PanelSnapshot panel) {
         try {
             String jsonText = buildStatusJsonString(st, lastPacketJson, targets, panel);
             writeBytesNoSync(statusFile, jsonText.getBytes(UTF8));
+            return true;
         } catch (Exception ignored) {
+            return false;
         }
     }
 
@@ -4724,36 +4745,63 @@ public class CarrotBridgeMain {
     }
 
     public static byte[] httpsDownloadWithTls12(String urlStr, int maxRedirects) throws Exception {
-        if (urlStr == null || !urlStr.startsWith("https://")) {
-            throw new IOException("Only https:// URLs are supported: " + urlStr);
-        }
-        return httpOrHttpsDownload(urlStr, maxRedirects, 10000, 15000);
+        return download(urlStr, maxRedirects, 10000, 15000, true, 4 * 1024 * 1024);
     }
 
     public static byte[] httpOrHttpsDownload(String urlStr, int maxRedirects, int connectTimeoutMs, int readTimeoutMs) throws Exception {
+        // OSRM has its own existing HTTP endpoints. OTA never uses this path.
+        return download(urlStr, maxRedirects, connectTimeoutMs, readTimeoutMs, false, 8 * 1024 * 1024);
+    }
+
+    static java.net.URI checkedUrl(String url, boolean ota) throws IOException {
+        java.net.URI uri;
+        try { uri = new java.net.URI(url); }
+        catch (Exception bad) { throw new IOException("Invalid URL"); }
+        String host = uri.getHost();
+        boolean tls = "https".equals(uri.getScheme());
+        if (host == null || uri.getUserInfo() != null || uri.getFragment() != null
+                || !(tls || (!ota && "http".equals(uri.getScheme())))) throw new IOException("Invalid protocol or host");
+        if (ota && ((uri.getPort() != -1 && uri.getPort() != 443)
+                || !("github.com".equals(host) || "raw.githubusercontent.com".equals(host)
+                || "release-assets.githubusercontent.com".equals(host) || "objects.githubusercontent.com".equals(host)))) {
+            throw new IOException("Unexpected OTA origin");
+        }
+        return uri;
+    }
+
+    static void authenticate(SSLSocket socket, String host) throws Exception {
+        socket.setEnabledProtocols(new String[]{"TLSv1.2"});
+        try {
+            socket.getClass().getMethod("setHostname", String.class).invoke(socket, host);
+        } catch (NoSuchMethodException ignored) {
+            // JSSE sends SNI for the peer host passed to createSocket.
+        }
+        // KitKat doesn't expose JSSE endpoint identification. Always check the Android
+        // HTTPS verifier there, after the platform trust manager has checked the chain.
+        boolean android = "Dalvik".equals(System.getProperty("java.vm.name"));
+        if (!android) {
+            javax.net.ssl.SSLParameters params = socket.getSSLParameters();
+            javax.net.ssl.SSLParameters.class.getMethod("setEndpointIdentificationAlgorithm", String.class)
+                    .invoke(params, "HTTPS");
+            socket.setSSLParameters(params);
+        }
+        socket.startHandshake();
+        if (android && !javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, socket.getSession())) {
+            throw new javax.net.ssl.SSLPeerUnverifiedException(host);
+        }
+    }
+
+    static byte[] download(String urlStr, int maxRedirects, int connectTimeoutMs, int readTimeoutMs,
+                           boolean ota, int limit) throws Exception {
         String currentUrl = urlStr;
         for (int hop = 0; hop <= maxRedirects; hop++) {
-            boolean isHttps = currentUrl != null && currentUrl.startsWith("https://");
-            boolean isHttp = currentUrl != null && currentUrl.startsWith("http://");
-            if (!isHttps && !isHttp) {
-                throw new IOException("Unsupported URL scheme: " + currentUrl);
-            }
-            String schemePrefix = isHttps ? "https://" : "http://";
-            int defaultPort = isHttps ? 443 : 80;
-
-            String withoutScheme = currentUrl.substring(schemePrefix.length());
-            int slashIdx = withoutScheme.indexOf('/');
-            String hostPort = slashIdx >= 0 ? withoutScheme.substring(0, slashIdx) : withoutScheme;
-            String path = slashIdx >= 0 ? withoutScheme.substring(slashIdx) : "/";
-            String host = hostPort;
-            int port = defaultPort;
-            int colonIdx = hostPort.indexOf(':');
-            if (colonIdx >= 0) {
-                port = Integer.parseInt(hostPort.substring(colonIdx + 1));
-                host = hostPort.substring(0, colonIdx);
-            }
-            String hostHeader = (port == defaultPort) ? host : (host + ":" + port);
-
+            java.net.URI uri = checkedUrl(currentUrl, ota);
+            boolean isHttps = "https".equals(uri.getScheme());
+            String host = uri.getHost();
+            String hostHeader = uri.getRawAuthority();
+            String path = uri.getRawPath().isEmpty() ? "/" : uri.getRawPath();
+            if (uri.getRawQuery() != null) path += "?" + uri.getRawQuery();
+            int port = uri.getPort() == -1 ? (isHttps ? 443 : 80) : uri.getPort();
             String ip = resolveHostViaPublicDns(host);
             if (ip == null || ip.isEmpty()) {
                 throw new IOException("Failed to resolve host via Public DNS: " + host);
@@ -4768,23 +4816,10 @@ public class CarrotBridgeMain {
                 Socket ioSock = rawSock;
                 if (isHttps) {
                     SSLContext sc = SSLContext.getInstance("TLSv1.2");
-                    TrustManager[] trustAll = new TrustManager[]{
-                            new X509TrustManager() {
-                                @Override public void checkClientTrusted(X509Certificate[] c, String a) {}
-                                @Override public void checkServerTrusted(X509Certificate[] c, String a) {}
-                                @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-                            }
-                    };
-                    sc.init(null, trustAll, new SecureRandom());
+                    sc.init(null, null, null);
                     SSLSocketFactory factory = sc.getSocketFactory();
                     sslSock = (SSLSocket) factory.createSocket(rawSock, host, port, true);
-                    sslSock.setEnabledProtocols(new String[]{"TLSv1.2"});
-                    try {
-                        Method setHostname = sslSock.getClass().getMethod("setHostname", String.class);
-                        setHostname.invoke(sslSock, host);
-                    } catch (Exception ignored) {
-                    }
-                    sslSock.startHandshake();
+                    authenticate(sslSock, host);
                     ioSock = sslSock;
                 }
 
@@ -4797,55 +4832,43 @@ public class CarrotBridgeMain {
                 out.write(req.getBytes(UTF8));
                 out.flush();
 
-                InputStream in = ioSock.getInputStream();
+                InputStream in = new java.io.BufferedInputStream(ioSock.getInputStream());
                 String statusLine = readAsciiLine(in);
                 if (statusLine == null) throw new IOException("Empty HTTP response from " + host);
                 int statusCode = parseHttpStatus(statusLine);
 
                 Map<String, String> headers = new LinkedHashMap<String, String>();
+                int headerBytes = 0;
                 while (true) {
                     String hline = readAsciiLine(in);
-                    if (hline == null || hline.isEmpty()) break;
+                    if (hline == null || (headerBytes += hline.length() + 2) > 65536) throw new IOException("Invalid headers");
+                    if (hline.isEmpty()) break;
                     int c = hline.indexOf(':');
-                    if (c > 0) {
-                        headers.put(hline.substring(0, c).trim().toLowerCase(Locale.US), hline.substring(c + 1).trim());
+                    if (c <= 0) throw new IOException("Malformed header");
+                    String key = hline.substring(0, c).trim().toLowerCase(Locale.US);
+                    if (headers.put(key, hline.substring(c + 1).trim()) != null
+                            && ("content-length".equals(key) || "transfer-encoding".equals(key) || "location".equals(key))) {
+                        throw new IOException("Ambiguous response header");
                     }
                 }
-
                 if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308) {
                     String loc = headers.get("location");
                     if (loc == null || loc.isEmpty()) {
                         throw new IOException("HTTP redirect without Location header: " + statusLine);
                     }
-                    if (loc.startsWith("/")) {
-                        currentUrl = schemePrefix + hostHeader + loc;
-                    } else {
-                        currentUrl = loc;
-                    }
+                    currentUrl = uri.resolve(loc).toASCIIString();
                     continue;
                 }
                 if (statusCode != 200) {
-                    throw new IOException("HTTP " + statusCode + " for " + currentUrl);
+                    throw new IOException("HTTP " + statusCode + " from " + host);
                 }
-
-                String te = headers.get("transfer-encoding");
-                if (te != null && te.toLowerCase(Locale.US).contains("chunked")) {
-                    return readChunkedBody(in);
-                }
-                String clStr = headers.get("content-length");
-                if (clStr != null) {
-                    int cl = parseIntSafe(clStr.trim(), -1);
-                    if (cl >= 0 && cl <= 64 * 1024 * 1024) {
-                        return readFixedBytes(in, cl);
-                    }
-                }
-                return readAllBytes(in);
+                return readHttpBody(in, headers, limit, ota);
             } finally {
                 if (sslSock != null) try { sslSock.close(); } catch (Exception ignored) {}
                 try { rawSock.close(); } catch (Exception ignored) {}
             }
         }
-        throw new IOException("Too many redirects for " + urlStr);
+        throw new IOException("Too many redirects");
     }
 
     private static byte[] readFixedBytes(InputStream in, int length) throws IOException {
@@ -5451,14 +5474,12 @@ public class CarrotBridgeMain {
     private static String readAsciiLine(InputStream in) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream(128);
         int b;
-        boolean gotAny = false;
         while ((b = in.read()) != -1) {
-            gotAny = true;
-            if (b == '\n') break;
-            if (b != '\r') buf.write(b);
+            if (b == '\r' && in.read() == '\n') return new String(buf.toByteArray(), UTF8);
+            if (b < 32 && b != '\t' || buf.size() >= 16384) throw new IOException("Invalid HTTP line");
+            buf.write(b);
         }
-        if (!gotAny && buf.size() == 0) return null;
-        return new String(buf.toByteArray(), UTF8);
+        throw new IOException("Unexpected HTTP EOF");
     }
 
     private static int parseHttpStatus(String statusLine) {
@@ -5469,39 +5490,38 @@ public class CarrotBridgeMain {
         return -1;
     }
 
-    private static byte[] readChunkedBody(InputStream in) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        while (true) {
-            String sizeLine = readAsciiLine(in);
-            if (sizeLine == null) break;
-            int semi = sizeLine.indexOf(';');
-            if (semi >= 0) sizeLine = sizeLine.substring(0, semi);
-            int chunkSize = Integer.parseInt(sizeLine.trim(), 16);
-            if (chunkSize == 0) {
-                readAsciiLine(in);
-                break;
+    static byte[] readHttpBody(InputStream in, Map<String, String> headers, int limit, boolean ota) throws IOException {
+        String encoding = headers.get("transfer-encoding");
+        String length = headers.get("content-length");
+        if (encoding != null) {
+            if (!"chunked".equalsIgnoreCase(encoding) || length != null) throw new IOException("Ambiguous encoding");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            while (true) {
+                String line = readAsciiLine(in);
+                String size = line.split(";", 2)[0];
+                if (!size.matches("[0-9a-fA-F]{1,7}")) throw new IOException("Invalid chunk");
+                int n = Integer.parseInt(size, 16);
+                if (n > limit - out.size()) throw new IOException("Oversize chunk");
+                if (n == 0) {
+                    for (int i = 0; i < 32; i++) if (readAsciiLine(in).isEmpty()) return out.toByteArray();
+                    throw new IOException("Excessive trailers");
+                }
+                out.write(readFixedBytes(in, n));
+                if (!readAsciiLine(in).isEmpty()) throw new IOException("Missing chunk delimiter");
             }
-            byte[] buf = new byte[chunkSize];
-            int readTotal = 0;
-            while (readTotal < chunkSize) {
-                int r = in.read(buf, readTotal, chunkSize - readTotal);
-                if (r < 0) throw new IOException("Unexpected EOF in chunked body");
-                readTotal += r;
-            }
-            out.write(buf);
-            readAsciiLine(in); // trailing CRLF
         }
-        return out.toByteArray();
+        if (length != null) {
+            if (!length.matches("[0-9]{1,9}") || Integer.parseInt(length) > limit) throw new IOException("Invalid size");
+            return readFixedBytes(in, Integer.parseInt(length));
+        }
+        if (ota) throw new IOException("Unframed OTA response");
+        return OtaUpdate.readBounded(in, limit);
     }
 
     private static byte[] readAllBytes(InputStream in) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int r;
-        while ((r = in.read(buf)) != -1) {
-            out.write(buf, 0, r);
+        try (InputStream owned = in) {
+            return OtaUpdate.readBounded(owned, 8 * 1024 * 1024);
         }
-        return out.toByteArray();
     }
 
     public static String sha256Hex(byte[] data) throws Exception {
@@ -5590,57 +5610,37 @@ public class CarrotBridgeMain {
             boolean hmgApiInstalled, boolean modInstalled, boolean force, String remotePanelVer, String installedPanelVer) {
         if (!hmgApiInstalled) return false;
         if (!modInstalled) return true;
-        if (force) return true;
+        if (force && compareSemver(remotePanelVer, installedPanelVer) >= 0) return true;
         if (remotePanelVer == null || remotePanelVer.trim().isEmpty()) return false;
         if (installedPanelVer == null || installedPanelVer.trim().isEmpty()) return true;
         return compareSemver(remotePanelVer.trim(), installedPanelVer.trim()) > 0;
     }
 
-    private static int syncHmgApiPanelIfNeeded(String verJson, boolean force) {
-        if (!isHmgApiInstalled()) {
-            return 0;
-        }
-        String releasePanelVer = extractJsonString(verJson, "release_panel_version");
-        String releasePanelUrl = extractJsonString(verJson, "release_panel_zip_url");
-        String releasePanelShaUrl = extractJsonString(verJson, "release_panel_zip_sha256_url");
-        if (releasePanelUrl.isEmpty() || releasePanelShaUrl.isEmpty()) {
-            return 0;
-        }
-        boolean modInstalled = isHmgApiPanelModInstalled();
-        String installedPanelVer = modInstalled ? readInstalledHmgApiPanelVersion() : "";
-        if (!needsHmgApiPanelSync(true, modInstalled, force, releasePanelVer, installedPanelVer)) {
+    static int syncHmgApiPanelIfNeeded(OtaUpdate ota, boolean force) {
+        if (!ota.hasHmgApi()) return 0;
+        String releasePanelVer = ota.remote.panelVersion;
+        boolean modInstalled = ota.panelInstalled();
+        String installedPanelVer = modInstalled ? ota.installedPanel() : "";
+        File pending = new File(ota.root, ".panel-pending");
+        if (!needsHmgApiPanelSync(true, modInstalled, force || pending.exists(), releasePanelVer, installedPanelVer)) {
             return 0;
         }
         try {
-            byte[] shaBytes = httpsDownloadWithTls12(releasePanelShaUrl, 5);
-            String expectedPanelSha = parseSha256Text(new String(shaBytes, UTF8));
-            if (expectedPanelSha.isEmpty()) {
-                throw new IOException("Invalid release panel SHA-256");
-            }
-
-            System.out.println("[AutoUpdate] HMG-API detected; syncing panel mod "
-                    + (releasePanelVer.isEmpty() ? "" : "v" + releasePanelVer + " ")
-                    + "(installed=" + (installedPanelVer.isEmpty() ? "none" : installedPanelVer) + ")");
-            byte[] zipBytes = httpsDownloadWithTls12(releasePanelUrl, 5);
-            String actualSha = sha256Hex(zipBytes);
-            if (!actualSha.equals(expectedPanelSha)) {
-                throw new IOException("Panel ZIP SHA-256 mismatch: expected=" + expectedPanelSha + " actual=" + actualSha);
-            }
-
-            ensureRamTmpDir();
-            File tmpZip = new File(PANEL_TMP_ZIP_PATH);
-            writeBytesNoSync(tmpZip, zipBytes);
+            byte[] zipBytes = ota.asset(ota.remote.panelUrl, ota.remote.panel);
+            File tmpZip = new File(ota.root, ".panel-verified.zip");
+            writeBytesAtomic(tmpZip, zipBytes);
             try {
-                CommandResult pingRes = execCommandWithStatus(new String[]{HMGAPI_DAEMON_BIN, "ping"}, 10000L);
+                ota.remote.panel.verify(OtaUpdate.read(tmpZip, ota.remote.panel.size));
+                writeBytesAtomic(pending, releasePanelVer.getBytes(UTF8));
+                CommandResult pingRes = ota.command(new String[]{HMGAPI_DAEMON_BIN, "ping"}, 10000L);
                 if (pingRes.exitCode != 0) {
-                    CommandResult daemonRes = execCommandWithStatus(new String[]{HMGAPI_DAEMON_BIN, "daemon"}, 15000L);
+                    CommandResult daemonRes = ota.command(new String[]{HMGAPI_DAEMON_BIN, "daemon"}, 15000L);
                     System.out.println("[AutoUpdate] hmgapid daemon start rc=" + daemonRes.exitCode
                             + (daemonRes.output.isEmpty() ? "" : " (" + daemonRes.output.trim() + ")"));
                     try { Thread.sleep(1500L); } catch (InterruptedException ignored) {}
                 }
 
-                boolean wasNewInstall = !isHmgApiPanelModInstalled();
-                CommandResult instRes = execCommandWithStatus(
+                CommandResult instRes = ota.command(
                         new String[]{HMGAPI_DAEMON_BIN, "engine", "install", tmpZip.getAbsolutePath()},
                         30000L
                 );
@@ -5650,34 +5650,29 @@ public class CarrotBridgeMain {
                     return -1;
                 }
 
-                CommandResult applyRes = execCommandWithStatus(
+                CommandResult applyRes = ota.command(
                         new String[]{HMGAPI_DAEMON_BIN, "engine", "apply"},
                         60000L
                 );
                 if (applyRes.exitCode != 0) {
                     System.out.println("[AutoUpdate] HMG-API panel apply failed rc=" + applyRes.exitCode
                             + ": " + applyRes.output.trim());
-                    if (wasNewInstall) {
-                        execCommandWithStatus(
-                                new String[]{HMGAPI_DAEMON_BIN, "engine", "remove", HMGAPI_PANEL_MOD_ID},
-                                15000L
-                        );
-                    }
                     return -1;
                 }
 
-                CommandResult appsRes = execCommandWithStatus(
+                CommandResult appsRes = ota.command(
                         new String[]{HMGAPI_DAEMON_BIN, "engine", "apps"},
                         60000L
                 );
                 if (appsRes.exitCode != 0) {
                     System.out.println("[AutoUpdate] HMG-API panel apps sync warning rc=" + appsRes.exitCode
                             + (appsRes.output.isEmpty() ? "" : ": " + appsRes.output.trim()));
+                    return -1;
                 }
-
+                if (!releasePanelVer.equals(ota.installedPanel()) || !pending.delete()) return -1;
                 StatusDashboardOverlay.invalidatePanelPackageCache();
                 System.out.println("[AutoUpdate] HMG-API panel installed and applied (sha256="
-                        + expectedPanelSha.substring(0, 12) + "...)");
+                        + ota.remote.panel.hash.substring(0, 12) + "...)");
                 return 1;
             } finally {
                 if (tmpZip.exists()) {
@@ -5690,149 +5685,36 @@ public class CarrotBridgeMain {
         }
     }
 
+    private static OtaUpdate updater(String dir) {
+        return new OtaUpdate(new File(dir), new File(OTA_RESTART_FLAG_PATH), BRIDGE_VERSION);
+    }
+
     public static int runAutoUpdate(String owner, String repo, String branch, String installDir, boolean force) {
-        String nowStr = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
-        File statusNoteFile = new File(installDir, "config/last_update_status.txt");
-        try {
-            String baseUrl = "https://raw.githubusercontent.com/" + owner + "/" + repo + "/" + branch;
-            String verUrl = baseUrl + "/version.json";
-            System.out.println("[AutoUpdate] Checking " + verUrl);
-
-            byte[] verBytes = httpsDownloadWithTls12(verUrl, 5);
-            String verJson = new String(verBytes, UTF8);
-
-            String remoteVersion = extractJsonString(verJson, "version");
-            if (remoteVersion.isEmpty()) {
-                System.out.println("[AutoUpdate] Invalid version.json");
-                return 2;
-            }
-
-            File localVerFile = new File(installDir, "version.json");
-            String localVersion = "";
-            if (localVerFile.exists()) {
-                byte[] localBytes = readAllBytes(new FileInputStream(localVerFile));
-                localVersion = extractJsonString(new String(localBytes, UTF8), "version");
-            }
-            File jarFile = new File(installDir, "bin/carrotbridge.jar");
-            boolean jarNeedsUpdate = !jarFile.exists() || !remoteVersion.equals(BRIDGE_VERSION);
-
-            System.out.println("[AutoUpdate] Local version=" + localVersion + " (jar=" + BRIDGE_VERSION + "), Remote version=" + remoteVersion);
-            if (!force && remoteVersion.equals(localVersion) && !jarNeedsUpdate) {
-                int panelRes = syncHmgApiPanelIfNeeded(verJson, false);
-                if (panelRes == 1) {
-                    String panelMsg = "분할화면 패널 자동 설치·적용 완료 (v" + BRIDGE_VERSION + ", " + nowStr + ")";
-                    lastAutoUpdateStatus = panelMsg;
-                    try { writeBytesAtomic(statusNoteFile, (panelMsg + "\n").getBytes(UTF8)); } catch (Exception ignored) {}
-                    writePendingUpdatePopup(buildPopupInfoFromVersionJson(
-                            verJson, BRIDGE_VERSION, remoteVersion, false, true, ""));
-                    healStaleServicePidFile(installDir);
-                    return 11;
-                }
-                System.out.println("[AutoUpdate] Already up to date.");
-                String msg = "최신 버전 유지 중 (v" + BRIDGE_VERSION + ", 내비ON 확인: " + nowStr + ")";
-                lastAutoUpdateStatus = msg;
-                try { writeBytesAtomic(statusNoteFile, (msg + "\n").getBytes(UTF8)); } catch (Exception ignored) {}
-                return 0;
-            }
-
-            // 1. Update scripts/configs listed in version.json "files" block
-            Pattern fileEntryPattern = Pattern.compile("\"([^\"]+)\"\\s*:\\s*\\{\\s*\"remote\"\\s*:\\s*\"([^\"]+)\"\\s*,\\s*\"sha256\"\\s*:\\s*\"([0-9a-fA-F]{64})\"");
-            Matcher m = fileEntryPattern.matcher(verJson);
-            int updatedCount = 0;
-            while (m.find()) {
-                String relTarget = m.group(1);
-                String remotePath = m.group(2);
-                String expectedSha = m.group(3).toLowerCase(Locale.US);
-
-                File targetFile = new File(installDir, relTarget);
-                String currentSha = targetFile.exists() ? sha256Hex(readAllBytes(new FileInputStream(targetFile))) : "";
-                if (!force && expectedSha.equals(currentSha)) {
-                    continue;
-                }
-
-                String fileUrl = remotePath.startsWith("https://") ? remotePath : (baseUrl + "/" + remotePath);
-                byte[] fileBytes = httpsDownloadWithTls12(fileUrl, 5);
-                String actualSha = sha256Hex(fileBytes);
-                if (!actualSha.equals(expectedSha)) {
-                    throw new IOException("SHA-256 mismatch for " + relTarget + ": expected=" + expectedSha + " actual=" + actualSha);
-                }
-
-                backupAndWriteAtomic(targetFile, fileBytes);
-                updatedCount++;
-                System.out.println("[AutoUpdate] Updated " + relTarget + " (sha256=" + actualSha.substring(0, 12) + "...)");
-            }
-
-            // 2. Check release JAR (carrotbridge.jar + carrotbridge.jar.sha256)
-            String releaseJarUrl = extractJsonString(verJson, "release_jar_url");
-            String releaseShaUrl = extractJsonString(verJson, "release_jar_sha256_url");
-            if (!releaseJarUrl.isEmpty() && !releaseShaUrl.isEmpty()) {
-                try {
-                    byte[] shaBytes = httpsDownloadWithTls12(releaseShaUrl, 5);
-                    String expectedJarSha = new String(shaBytes, UTF8).trim().split("\\s+")[0].toLowerCase(Locale.US);
-                    if (expectedJarSha.length() == 64) {
-                        String currentJarSha = jarFile.exists() ? sha256Hex(readAllBytes(new FileInputStream(jarFile))) : "";
-                        if (force || !expectedJarSha.equals(currentJarSha)) {
-                            byte[] jarBytes = httpsDownloadWithTls12(releaseJarUrl, 5);
-                            String actualJarSha = sha256Hex(jarBytes);
-                            if (!actualJarSha.equals(expectedJarSha)) {
-                                throw new IOException("JAR SHA-256 mismatch: expected=" + expectedJarSha + " actual=" + actualJarSha);
-                            }
-                            backupAndWriteAtomic(jarFile, jarBytes);
-                            updatedCount++;
-                            System.out.println("[AutoUpdate] Updated bin/carrotbridge.jar (sha256=" + actualJarSha.substring(0, 12) + "...)");
-                        }
-                    }
-                } catch (Exception jarEx) {
-                    System.out.println("[AutoUpdate] Release JAR check failed: " + jarEx.getMessage());
-                    if (jarNeedsUpdate) {
-                        // Do not mark local version.json as up-to-date if the required JAR update failed
-                        return 1;
-                    }
-                }
-            }
-
-            // 3. Optional HMG-API split-screen panel mod install/update (no-op when HMG-API is absent)
-            int panelRes = syncHmgApiPanelIfNeeded(verJson, force);
-
-            writeBytesAtomic(localVerFile, verBytes);
-            System.out.println("[AutoUpdate] Update completed successfully (" + updatedCount + " files updated to v" + remoteVersion + ").");
-            String doneMsg;
-            if (updatedCount > 0) {
-                doneMsg = "새 버전(v" + remoteVersion + ") 업데이트 완료"
-                        + (panelRes == 1 ? " · 분할화면 패널 적용" : "")
-                        + " (" + nowStr + ")";
-            } else if (panelRes == 1) {
-                doneMsg = "분할화면 패널 자동 설치·적용 완료 (v" + remoteVersion + ", " + nowStr + ")";
-            } else {
-                doneMsg = "최신 버전 유지 중 (v" + remoteVersion + ", 내비ON 확인: " + nowStr + ")";
-            }
-            lastAutoUpdateStatus = doneMsg;
-            try { writeBytesAtomic(statusNoteFile, (doneMsg + "\n").getBytes(UTF8)); } catch (Exception ignored) {}
-            if (updatedCount > 0 || panelRes == 1) {
-                String fallbackChangelogMd = "";
-                if (extractJsonStringUnescaped(verJson, "release_notes").isEmpty()) {
-                    try {
-                        byte[] mdBytes = httpsDownloadWithTls12(baseUrl + "/changelog/v" + remoteVersion + ".md", 5);
-                        fallbackChangelogMd = new String(mdBytes, UTF8);
-                    } catch (Exception ignored) {
-                    }
-                }
-                String prevVer = !localVersion.isEmpty() ? localVersion : BRIDGE_VERSION;
-                writePendingUpdatePopup(buildPopupInfoFromVersionJson(
-                        verJson, prevVer, remoteVersion, updatedCount > 0, panelRes == 1, fallbackChangelogMd));
-            }
-            healStaleServicePidFile(installDir);
-            if (updatedCount > 0) return 10; // 10 signals caller to restart daemon
-            if (panelRes == 1) return 11;    // 11 signals panel mod installed/applied live (no daemon restart)
-            return 0;
-        } catch (Exception e) {
-            System.out.println("[AutoUpdate] Error: " + e.getMessage());
-            String errMsg = "내비 켜질 때 1회 자동 확인 (최근 확인 실패: " + nowStr + ")";
-            lastAutoUpdateStatus = errMsg;
-            try { writeBytesAtomic(statusNoteFile, (errMsg + "\n").getBytes(UTF8)); } catch (Exception ignored) {}
-            healStaleServicePidFile(installDir);
-            return 1;
+        if (!"GRT47".equals(owner) || !"HKG_5W_CarrotNavi".equals(repo) || !"main".equals(branch)) {
+            return OtaUpdate.INVALID;
         }
+        OtaUpdate ota = updater(installDir);
+        int rc = ota.update(force);
+        String msg;
+        switch (rc) {
+            case 0: msg = "최신 버전 유지 중 (v" + BRIDGE_VERSION + ")"; break;
+            case OtaUpdate.RESTART: msg = "새 버전(v" + ota.remote.version + ") 기동 확인 대기"; break;
+            case OtaUpdate.PANEL_OK: msg = "분할화면 패널 자동 설치·적용 완료"; break;
+            case OtaUpdate.PANEL_ERROR: msg = "본체 최신 · 분할화면 패널 확인 또는 적용 실패"; break;
+            case OtaUpdate.BUSY: msg = "업데이트 기동 확인 중"; break;
+            case OtaUpdate.INVALID: msg = "서명 또는 버전 검증 실패"; break;
+            default: msg = "업데이트 다운로드 또는 적용 실패";
+        }
+        lastAutoUpdateStatus = msg + " (" + new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()) + ")";
+        try {
+            writeBytesAtomic(new File(installDir, "config/last_update_status.txt"), (lastAutoUpdateStatus + "\n").getBytes(UTF8));
+        } catch (IOException ignored) {}
+        if (rc == OtaUpdate.RESTART || rc == OtaUpdate.PANEL_OK) {
+            writePendingUpdatePopup(buildPopupInfoFromVersionJson(new String(ota.remote.bytes, UTF8),
+                    ota.previous, ota.remote.version, rc == OtaUpdate.RESTART, rc == OtaUpdate.PANEL_OK, ""));
+        }
+        if (rc != OtaUpdate.BUSY) healStaleServicePidFile(installDir);
+        return rc;
     }
 
     private static void healStaleServicePidFile(String installDir) {
@@ -6104,20 +5986,7 @@ public class CarrotBridgeMain {
         return m.find() ? m.group(1).trim() : "";
     }
 
-    private static void backupAndWriteAtomic(File target, byte[] content) throws IOException {
-        File parent = target.getParentFile();
-        if (parent != null && !parent.exists()) parent.mkdirs();
-        if (target.exists()) {
-            File bak = new File(target.getAbsolutePath() + ".bak");
-            copyFile(target, bak);
-        }
-        writeBytesAtomic(target, content);
-        if (target.getName().endsWith(".sh")) {
-            target.setExecutable(true, false);
-        }
-    }
-
-    private static void writeBytesAtomic(File target, byte[] content) throws IOException {
+    static void writeBytesAtomic(File target, byte[] content) throws IOException {
         writeBytesInternal(target, content, true);
     }
 
@@ -6128,7 +5997,8 @@ public class CarrotBridgeMain {
     private static void writeBytesInternal(File target, byte[] content, boolean syncDisk) throws IOException {
         File parent = target.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
-        File tmp = new File(target.getAbsolutePath() + ".tmp");
+        File tmp = syncDisk ? File.createTempFile(".carrot-", ".tmp", target.getAbsoluteFile().getParentFile())
+                : new File(target.getAbsolutePath() + ".tmp");
         FileOutputStream fos = new FileOutputStream(tmp);
         try {
             fos.write(content);
@@ -6141,24 +6011,24 @@ public class CarrotBridgeMain {
         if (!syncDisk) {
             tmp.setReadable(true, false);
         }
-        if (target.exists() && !tmp.renameTo(target)) {
-            target.delete();
-            tmp.renameTo(target);
-        } else {
-            tmp.renameTo(target);
+        if (syncDisk && target.getName().endsWith(".sh") && !tmp.setExecutable(true, false)) {
+            throw new IOException("Cannot prepare script " + target);
         }
-        if (!syncDisk) {
-            target.setReadable(true, false);
-        }
-    }
-
-    private static void copyFile(File src, File dst) throws IOException {
-        FileInputStream in = new FileInputStream(src);
-        try {
-            byte[] data = readAllBytes(in);
-            writeBytesAtomic(dst, data);
-        } finally {
-            in.close();
+        if (!tmp.renameTo(target)) {
+            // Android rename replaces atomically. On Windows File.renameTo refuses an existing target.
+            if (File.separatorChar != '\\') throw new IOException("Cannot replace " + target);
+            try {
+                Class<?> path = Class.forName("java.nio.file.Path");
+                Class<?> option = Class.forName("java.nio.file.StandardCopyOption");
+                Object opts = java.lang.reflect.Array.newInstance(Class.forName("java.nio.file.CopyOption"), 2);
+                java.lang.reflect.Array.set(opts, 0, option.getField("ATOMIC_MOVE").get(null));
+                java.lang.reflect.Array.set(opts, 1, option.getField("REPLACE_EXISTING").get(null));
+                Method toPath = File.class.getMethod("toPath");
+                Class.forName("java.nio.file.Files").getMethod("move", path, path, opts.getClass())
+                        .invoke(null, toPath.invoke(tmp), toPath.invoke(target), opts);
+            } catch (Exception failure) {
+                throw new IOException("Cannot replace " + target, failure);
+            }
         }
     }
 
@@ -8942,11 +8812,11 @@ public class CarrotBridgeMain {
             if (rc == 0) {
                 actionBannerMsg = "✅ 현재 최신 버전(v" + BRIDGE_VERSION + ")입니다. (" + nowStr + ")";
             } else if (rc == 10) {
-                actionBannerMsg = "🎉 업데이트 적용 완료! 브릿지 데몬을 재시작합니다...";
+                actionBannerMsg = "새 버전 기동 확인을 위해 브릿지를 재시작합니다.";
             } else if (rc == 11) {
                 actionBannerMsg = "🎉 분할화면 패널 자동 설치 완료! (순정 분할화면 설정에서 CarrotNavi 체크) (" + nowStr + ")";
             } else {
-                actionBannerMsg = "⚠️ GitHub 연결 실패 (LTE/데이터 연결 상태를 확인해주세요)";
+                actionBannerMsg = lastAutoUpdateStatus;
             }
             postToUi(REFRESH_TASK);
         }
@@ -10728,6 +10598,10 @@ public class CarrotBridgeMain {
             setProcessArgV0(PROCESS_ARGV0);
             String installDir = args.length >= 2 ? args[1] : "/data/nemesis/apps/carrotnavi.bridge";
             runDaemon(installDir);
+        } else if ("repair".equals(args[0]) && args.length == 2) {
+            System.exit(updater(args[1]).repairConfirmed() ? 10 : 0);
+        } else if ("recover".equals(args[0]) && args.length == 2) {
+            System.exit(updater(args[1]).prepareBoot() ? 12 : 0);
         } else if ("update".equals(args[0])) {
             String owner = args.length >= 2 ? args[1] : "GRT47";
             String repo = args.length >= 3 ? args[2] : "HKG_5W_CarrotNavi";

@@ -1,0 +1,29 @@
+{
+  "version": "1.3.11",
+  "repository": "https://github.com/GRT47/HKG_5W_CarrotNavi.git",
+  "branch": "main",
+  "release_jar_url": "https://github.com/GRT47/HKG_5W_CarrotNavi/releases/latest/download/carrotbridge.jar",
+  "release_jar_sha256_url": "https://github.com/GRT47/HKG_5W_CarrotNavi/releases/latest/download/carrotbridge.jar.sha256",
+  "release_panel_version": "1.2.2",
+  "release_panel_zip_url": "https://github.com/GRT47/HKG_5W_CarrotNavi/releases/latest/download/carrotbridge-panel.zip",
+  "release_panel_zip_sha256_url": "https://github.com/GRT47/HKG_5W_CarrotNavi/releases/latest/download/carrotbridge-panel.zip.sha256",
+  "release_notes": "[수정된 문제]\n• NEMESIS v1.17.4 이상에서 USB 신규 설치가 차단되던 문제 수정 (v1.16.9 하위 호환 유지)\n  - NEMESIS.data의 version= 항목을 패키지 버전(1.3.10)으로 기록하던 부분을 메타데이터 스키마 버전(version=1.1)과 패키지 버전(package-version=1.3.11)으로 분리했습니다.\n  - hmg_nemesis v1.17.4의 META_VERSION(1.3) 검사에서 exit 24(\"requires newer version of NEMESIS\")로 설치가 거부되던 문제를 해결했으며, type=application,service, os=any, models=any 표준 필드를 명시해 v1.16.9와 v1.17.4 양쪽 모두에서 정상 설치·동작하도록 맞췄습니다.\n  - 빌드 스크립트(build_package.py)에 NEMESIS.data 스키마 버전(<= 1.3) 및 package-version 일치 검사를 추가해 재발을 방지했습니다.\n  - (참고: HMG-API 설치 차량은 hmg_nemesis v1.17.4 자체 요구 사항에 따라 HMG-API를 1.1.0-rc.10 이상으로 먼저 업데이트해야 합니다.)",
+  "files": {
+    "svc/bridge-daemon.sh": {
+      "remote": "package_carrotnavi_bridge/svc/bridge-daemon.sh",
+      "sha256": "661db297919671a7a798a656118b273a910e630b93dbb32014af3fabbdbc1ac6"
+    },
+    "bin/launch.sh": {
+      "remote": "package_carrotnavi_bridge/bin/launch.sh",
+      "sha256": "36962e4cd6ad90a9f15a4f045ba567ffc5a5926d9485b5bda65a5d7649193fb5"
+    },
+    "scripts/tbt-dump.sh": {
+      "remote": "package_carrotnavi_bridge/scripts/tbt-dump.sh",
+      "sha256": "dd16b8272ca824ba37a415b6045bd9f95cb31d51d5076ebc2d35468687f4660f"
+    },
+    "config/bridge_config.json": {
+      "remote": "package_carrotnavi_bridge/config/bridge_config.json",
+      "sha256": "6afd5256d2e693ec0270c15ce65b7249b34a1a37d3d40dae0e2fa6613b795907"
+    }
+  }
+}

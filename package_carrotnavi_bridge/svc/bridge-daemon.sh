@@ -196,15 +196,38 @@ start_bridge_java() {
     log_info "Started CarrotBridgeMain daemon (pid=$BRIDGE_PID, dir=$INSTALL_DIR)"
 }
 
+# Recover before starting an unconfirmed generation, including after a power loss.
+OTA_DIR="$INSTALL_DIR/.ota-active"
+recover_ota() {
+    (cd "$OTA_DIR" && /system/bin/busybox sha256sum -c recovery.sha256) >/dev/null 2>&1 || return 1
+    CLASSPATH="$OTA_DIR/recovery.jar" /system/bin/app_process /system/bin com.hkg.carrotbridge.CarrotBridgeMain recover "$INSTALL_DIR"
+    recovery_rc=$?
+    case "$recovery_rc" in
+        0|12)
+            rm -f "$OTA_RESTART_FILE" "/data/local/tmp/carrotbridge_ota_restart" 2>/dev/null
+            # Re-read the selected watchdog instead of continuing the old shell image.
+            exec /system/bin/sh "$INSTALL_DIR/svc/bridge-daemon.sh" --ota-resume
+            ;;
+    esac
+    return 1
+}
+
 check_bridge_java_watchdog() {
     if [ -z "$BRIDGE_PID" ] || ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+        if [ -f "$OTA_DIR/state" ]; then
+            recover_ota || return 1
+        fi
         elapsed_loops=$((LOOP_COUNT - ${BRIDGE_START_LOOP:-0}))
         if [ -f "$OTA_RESTART_FILE" ] || [ -f "/data/local/tmp/carrotbridge_ota_restart" ]; then
             rm -f "$OTA_RESTART_FILE" "/data/local/tmp/carrotbridge_ota_restart" 2>/dev/null
-        elif [ "$elapsed_loops" -ge 0 ] && [ "$elapsed_loops" -le 3 ] && [ -f "$INSTALL_DIR/bin/carrotbridge.jar.bak" ]; then
-            log_info "Daemon exited within ${elapsed_loops} loops! Rolling back carrotbridge.jar.bak -> carrotbridge.jar"
-            cp "$INSTALL_DIR/bin/carrotbridge.jar.bak" "$INSTALL_DIR/bin/carrotbridge.jar" 2>/dev/null
-            rm -f "$INSTALL_DIR/bin/carrotbridge.jar.bak" 2>/dev/null
+        elif [ "$elapsed_loops" -ge 0 ] && [ "$elapsed_loops" -le 3 ] && [ -f "$INSTALL_DIR/.ota-confirmed/state" ]; then
+            saved="$INSTALL_DIR/.ota-confirmed"
+            if (cd "$saved" && /system/bin/busybox sha256sum -c recovery.sha256) >/dev/null 2>&1; then
+                CLASSPATH="$saved/recovery.jar" /system/bin/app_process /system/bin com.hkg.carrotbridge.CarrotBridgeMain repair "$INSTALL_DIR"
+                if [ -f "$OTA_DIR/state" ]; then
+                    recover_ota || return 1
+                fi
+            fi
         fi
         start_bridge_java
     fi
@@ -214,7 +237,7 @@ run_github_update_check() {
     log_info "Triggering GitHub Auto-Update check (GRT47/HKG_5W_CarrotNavi)..."
     if [ -n "$BRIDGE_PID" ] && kill -0 "$BRIDGE_PID" 2>/dev/null; then
         echo 1 > "$CHECK_UPDATE_FILE" 2>/dev/null
-    else
+    elif [ ! -f "$OTA_DIR/state" ]; then
         CLASSPATH="$INSTALL_DIR/bin/carrotbridge.jar" /system/bin/app_process /system/bin com.hkg.carrotbridge.CarrotBridgeMain update GRT47 HKG_5W_CarrotNavi main "$INSTALL_DIR" >>"$UPDATER_LOG_FILE" 2>&1
     fi
 }
@@ -231,8 +254,11 @@ log_info "Service started (pid=$$)"
 
 HOTSPOT_CONF="$INSTALL_DIR/config/hotspot_auto.conf"
 WIFI_CONF="$INSTALL_DIR/config/wifi_auto.conf"
+if [ "$1" != "--ota-resume" ] && [ -f "$OTA_DIR/state" ]; then
+    recover_ota || { log_info "OTA recovery blocked, retaining backup"; exit 1; }
+fi
 # Created by the dashboard "WiFi(Client) 설정" button to pause auto-hotspot maintenance until the next boot
-rm -f "$HOTSPOT_PAUSE_FILE" "/data/local/tmp/carrotbridge_hotspot_pause" 2>/dev/null
+[ "$1" = "--ota-resume" ] || rm -f "$HOTSPOT_PAUSE_FILE" "/data/local/tmp/carrotbridge_hotspot_pause" 2>/dev/null
 if [ -f "$HOTSPOT_CONF" ]; then
     raw_conf=""
     IFS= read -r raw_conf 2>/dev/null < "$HOTSPOT_CONF"
@@ -261,7 +287,9 @@ done
 sleep 2 &
 wait $!
 
-if [ "$(getprop persist.sys.hotspot.auto)" != "0" ]; then
+if [ "$1" = "--ota-resume" ]; then
+    : # retain the current radio session
+elif [ "$(getprop persist.sys.hotspot.auto)" != "0" ]; then
     apply_hotspot_props
     if ! is_softap_active; then
         log_info "Boot completed: auto-enabling Wi-Fi Hotspot"
@@ -283,9 +311,11 @@ start_bridge_java
 LOOP_COUNT=0
 USB_DUMPED_SESSION=0
 NAVI_STARTUP_UPDATED=0
+[ "$1" = "--ota-resume" ] && NAVI_STARTUP_UPDATED=1
 WAS_SLEEP_OR_OFF=0
 # Re-check auto-WiFi(Client) for ~60 s (12 loops x 5 s) after boot / ACC wakeup, in case HKMC services turn STA off
 WIFI_RECHECK_UNTIL=12
+[ "$1" = "--ota-resume" ] && WIFI_RECHECK_UNTIL=0
 
 while true; do
     LOOP_COUNT=$((LOOP_COUNT + 1))
